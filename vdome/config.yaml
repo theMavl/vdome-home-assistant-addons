@@ -9,9 +9,6 @@ arch:
   - amd64
 
 stage: experimental
-startup: application
-boot: auto
-init: true
 timeout: 30
 tmpfs: true
 
@@ -19,9 +16,6 @@ ingress: true
 ingress_port: 8080
 panel_icon: "mdi:door"
 panel_title: "VDome"
-panel_admin: true
-
-watchdog: "http://[HOST]:[PORT:8080]/healthz"
 
 ports:
   "8080/tcp": null

@@ -16,4 +16,7 @@ LABEL \
     org.opencontainers.image.description="МТС VDome door control and FCM receiver for Home Assistant" \
     org.opencontainers.image.source="https://github.com/theMavl/vdome-home-assistant-addons"
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).read()"]
+
 CMD ["python", "-B", "-m", "vdome", "--bind", "0.0.0.0", "--port", "8080", "--data-dir", "/data"]
