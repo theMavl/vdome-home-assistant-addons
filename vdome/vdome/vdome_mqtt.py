@@ -26,7 +26,7 @@ AUTO_OPTIONS = {
     "once": "Следующий звонок",
     "24h": "24 часа",
 }
-ADDON_VERSION = "0.2.0"
+ADDON_VERSION = "0.2.1"
 
 
 @dataclass(frozen=True)

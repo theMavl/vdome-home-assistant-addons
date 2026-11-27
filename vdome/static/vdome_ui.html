@@ -17,6 +17,11 @@
     .span { grid-column: 1 / -1; }
     .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
     .detail { color: color-mix(in srgb, CanvasText 75%, Canvas); font-size: .9rem; }
+    .status { --status-color: #f59e0b; display: flex; align-items: center; gap: 9px; padding: 9px 11px; border: 1px solid color-mix(in srgb, var(--status-color) 55%, Canvas); border-radius: 9px; background: color-mix(in srgb, var(--status-color) 13%, Canvas); font-size: .9rem; font-weight: 650; }
+    .status::before { content: ""; flex: 0 0 auto; width: 11px; height: 11px; border-radius: 50%; background: var(--status-color); box-shadow: 0 0 0 3px color-mix(in srgb, var(--status-color) 20%, transparent); }
+    .status.ok { --status-color: #22a447; }
+    .status.pending { --status-color: #e59b16; }
+    .status.error { --status-color: #d64545; }
     button, .button, select, textarea { font: inherit; color: inherit; background: Canvas; border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
     button, .button { cursor: pointer; }
     .button { display: inline-block; text-decoration: none; }
@@ -48,7 +53,7 @@
     </section>
     <section>
       <h2>Автооткрытие</h2>
-      <p id="pushStatus" class="detail">Подключение к FCM…</p>
+      <p id="pushStatus" class="status pending" role="status" aria-live="polite">Подключаем FCM…</p>
       <div class="row"><button id="registerFcm" type="button" disabled>Новая регистрация FCM</button></div>
       <label for="autoMode" class="detail">Режим автооткрытия</label>
       <select id="autoMode" disabled>
@@ -62,7 +67,7 @@
     </section>
     <section>
       <h2>Сессия МТС</h2>
-      <p id="mtsStatus" class="detail"></p>
+      <p id="mtsStatus" class="status pending" role="status" aria-live="polite">Проверяем вход в МТС ID…</p>
       <div class="row"><a class="button" href="ui/login" target="_blank" rel="noopener noreferrer">Войти через МТС ID</a></div>
       <details>
         <summary>Вставить ответ МТС ID</summary>
@@ -75,7 +80,7 @@
     </section>
     <section>
       <h2>Home Assistant / MQTT</h2>
-      <p id="mqttStatus" class="detail">Подключаем MQTT…</p>
+      <p id="mqttStatus" class="status pending" role="status" aria-live="polite">Подключаем MQTT…</p>
       <p class="detail">Нативные сущности публикуются через MQTT Discovery и появляются в устройстве VDome автоматически.</p>
       <details>
         <summary>Устаревшая ручная REST-конфигурация</summary>

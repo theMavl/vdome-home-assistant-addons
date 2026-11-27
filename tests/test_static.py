@@ -28,6 +28,18 @@ class IngressStaticTests(unittest.TestCase):
         self.assertIn('target="_blank"', html)
         self.assertIn("web.HTTPFound(login_url())", service)
 
+    def test_connection_states_are_explicit_colored_statuses(self):
+        html = (ROOT / "static" / "vdome_ui.html").read_text(encoding="utf-8")
+        javascript = (ROOT / "static" / "vdome_ui.js").read_text(encoding="utf-8")
+        self.assertIn('.status.ok { --status-color:', html)
+        self.assertIn('.status.error { --status-color:', html)
+        self.assertIn('id="mtsStatus" class="status pending"', html)
+        self.assertIn('id="pushStatus" class="status pending"', html)
+        self.assertIn("МТС ID подключён — вход активен", javascript)
+        self.assertIn("FCM активно — входящие звонки принимаются", javascript)
+        self.assertIn("function setStatus(id, text, tone)", javascript)
+        self.assertIn("event.kind === 'mqtt_status' ? mqttLabels : pushLabels", javascript)
+
 
 if __name__ == "__main__":
     unittest.main()
