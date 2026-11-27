@@ -81,6 +81,11 @@ class RequestAccessTests(unittest.TestCase):
     def test_ingress_proxy_can_use_ui(self):
         self.assertEqual("ingress", request_access(self.settings, "172.30.32.2", "/ui/status"))
 
+    def test_health_check_is_limited_to_loopback(self):
+        self.assertEqual("health", request_access(self.settings, "127.0.0.1", "/healthz"))
+        self.assertEqual("health", request_access(self.settings, "::1", "/healthz"))
+        self.assertIsNone(request_access(self.settings, "172.30.0.10", "/healthz"))
+
     def test_api_requires_bearer_token(self):
         self.assertIsNone(request_access(self.settings, "172.30.0.10", "/api/v1/status"))
         self.assertEqual(

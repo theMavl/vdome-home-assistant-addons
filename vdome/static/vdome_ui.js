@@ -110,11 +110,6 @@ async function run(action) {
   }
 }
 
-element('login').addEventListener('click', () => run(async () => {
-  const result = await request('ui/login-url');
-  const login = window.open(result.url, '_blank', 'noopener');
-  if (!login) window.location.assign(result.url);
-}));
 element('sessionForm').addEventListener('submit', event => {
   event.preventDefault();
   run(async () => {

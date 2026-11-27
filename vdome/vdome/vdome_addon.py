@@ -110,6 +110,8 @@ def request_access(settings, remote, path, authorization=None):
     """Classify an app-mode request as ingress, API, or denied."""
     if not settings.enabled:
         return "standalone"
+    if path == "/healthz" and remote in {"127.0.0.1", "::1"}:
+        return "health"
     if remote in settings.trusted_proxies:
         return "ingress"
     if not path.startswith("/api/v1/"):

@@ -700,7 +700,7 @@ def create_app(runtime, *, background=True, addon=None):
         return web.json_response([door] if door else [])
 
     async def login(_request):
-        return web.json_response({"url": login_url()})
+        raise web.HTTPFound(login_url())
 
     async def session(request):
         data = await request.json()
@@ -745,7 +745,7 @@ def create_app(runtime, *, background=True, addon=None):
     app.add_routes([
         web.get("/", index), web.get("/healthz", health), web.get("/ui.js", javascript),
         web.get("/ui/status", ui_status), web.get("/ui/api-config", api_config),
-        web.get("/ui/login-url", login), web.get("/ui/log", logs), web.post("/ui/session", session),
+        web.get("/ui/login", login), web.get("/ui/log", logs), web.post("/ui/session", session),
         web.put("/ui/door", door), web.post("/ui/open", open_door),
         web.put("/ui/auto-open", auto), web.put("/ui/auto-hangup", auto_hangup),
         web.post("/ui/fcm/register", fcm_registration),

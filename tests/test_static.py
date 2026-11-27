@@ -18,6 +18,16 @@ class IngressStaticTests(unittest.TestCase):
         self.assertIn("frame-ancestors 'self'", service)
         self.assertNotIn("frame-ancestors 'none'", service)
 
+    def test_mts_login_never_replaces_ingress_frame(self):
+        html = (ROOT / "static" / "vdome_ui.html").read_text(encoding="utf-8")
+        javascript = (ROOT / "static" / "vdome_ui.js").read_text(encoding="utf-8")
+        service = (ROOT / "vdome" / "vdome_service.py").read_text(encoding="utf-8")
+        self.assertNotIn("window.location", javascript)
+        self.assertNotIn("window.open", javascript)
+        self.assertIn('href="ui/login"', html)
+        self.assertIn('target="_blank"', html)
+        self.assertIn("web.HTTPFound(login_url())", service)
+
 
 if __name__ == "__main__":
     unittest.main()

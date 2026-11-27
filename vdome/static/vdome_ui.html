@@ -17,8 +17,9 @@
     .span { grid-column: 1 / -1; }
     .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
     .detail { color: color-mix(in srgb, CanvasText 75%, Canvas); font-size: .9rem; }
-    button, select, textarea { font: inherit; color: inherit; background: Canvas; border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
-    button { cursor: pointer; }
+    button, .button, select, textarea { font: inherit; color: inherit; background: Canvas; border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+    button, .button { cursor: pointer; }
+    .button { display: inline-block; text-decoration: none; }
     button:disabled { cursor: default; opacity: .5; }
     #open { background: #175b46; border-color: #175b46; color: white; }
     select, textarea { width: 100%; }
@@ -62,7 +63,7 @@
     <section>
       <h2>Сессия МТС</h2>
       <p id="mtsStatus" class="detail"></p>
-      <div class="row"><button id="login" type="button">Войти через МТС ID</button></div>
+      <div class="row"><a class="button" href="ui/login" target="_blank" rel="noopener noreferrer">Войти через МТС ID</a></div>
       <details>
         <summary>Вставить ответ МТС ID</summary>
         <form id="sessionForm">
