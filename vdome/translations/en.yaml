@@ -1,0 +1,22 @@
+configuration:
+  log_level:
+    name: "Log level"
+    description: "Verbosity of messages in the app log."
+  api_hostname:
+    name: "Internal API hostname"
+    description: "The app DNS name on the internal Home Assistant network."
+  firebase_project_id:
+    name: "Firebase Project ID"
+    description: "Firebase project identifier used by the VDome Android app."
+  firebase_app_id:
+    name: "Firebase App ID"
+    description: "Firebase Android application identifier."
+  firebase_api_key:
+    name: "Firebase API key"
+    description: "Firebase API key used by the VDome Android app."
+  firebase_sender_id:
+    name: "Firebase Sender ID"
+    description: "FCM sender identifier."
+  vdome_app_version:
+    name: "VDome app version"
+    description: "Android app version reported while registering with VDome."

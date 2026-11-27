@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>VDome</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; --line: color-mix(in srgb, CanvasText 20%, Canvas); }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: Canvas; color: CanvasText; }
+    main { width: min(960px, calc(100% - 36px)); margin: 44px auto; }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: 2rem; margin-bottom: 18px; }
+    h2 { font-size: 1.1rem; }
+    .grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; }
+    section { border: 1px solid var(--line); border-radius: 14px; padding: 18px; display: grid; gap: 12px; align-content: start; }
+    .span { grid-column: 1 / -1; }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
+    .detail { color: color-mix(in srgb, CanvasText 75%, Canvas); font-size: .9rem; }
+    button, select, textarea { font: inherit; color: inherit; background: Canvas; border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+    button { cursor: pointer; }
+    button:disabled { cursor: default; opacity: .5; }
+    #open { background: #175b46; border-color: #175b46; color: white; }
+    select, textarea { width: 100%; }
+    textarea { font: .85rem/1.4 ui-monospace, monospace; min-height: 68px; resize: vertical; }
+    details summary { cursor: pointer; }
+    form { display: grid; gap: 8px; margin-top: 10px; }
+    [hidden] { display: none !important; }
+    #notice { min-height: 1.6em; padding: 0 2px 8px; }
+    ol { list-style: none; margin: 0; padding: 0; max-height: 280px; overflow: auto; }
+    li { display: grid; grid-template-columns: 74px 1fr; gap: 10px; border-top: 1px solid var(--line); padding: 6px 0; overflow-wrap: anywhere; }
+    time { font-variant-numeric: tabular-nums; }
+    @media (max-width: 650px) { .grid { grid-template-columns: 1fr; } main { margin: 22px auto; } }
+  </style>
+  <script src="ui.js" defer></script>
+</head>
+<body>
+<main>
+  <h1>VDome</h1>
+  <p id="notice" role="status" aria-live="polite"></p>
+  <div class="grid">
+    <section>
+      <h2>Дверь</h2>
+      <label for="door" class="detail">Панель и замок</label>
+      <select id="door" disabled></select>
+      <div class="row"><button id="open" disabled>Открыть дверь</button></div>
+    </section>
+    <section>
+      <h2>Автооткрытие</h2>
+      <p id="pushStatus" class="detail">Подключение к FCM…</p>
+      <div class="row"><button id="registerFcm" type="button" disabled>Новая регистрация FCM</button></div>
+      <label for="autoMode" class="detail">Режим автооткрытия</label>
+      <select id="autoMode" disabled>
+        <option value="off">Выключено</option>
+        <option value="once">Только следующий звонок</option>
+        <option value="24h">Все звонки в течение 24 часов</option>
+      </select>
+      <p id="autoUntil" class="detail" hidden></p>
+      <label><input type="checkbox" id="autoHangup"> Сбрасывать звонок после открытия</label>
+      <p id="lastWakeUp" class="detail"></p>
+    </section>
+    <section>
+      <h2>Сессия МТС</h2>
+      <p id="mtsStatus" class="detail"></p>
+      <div class="row"><button id="login" type="button">Войти через МТС ID</button></div>
+      <details>
+        <summary>Вставить ответ МТС ID</summary>
+        <form id="sessionForm">
+          <label class="detail" for="session">Скопируй целиком JSON со страницы, которая откроется после входа в МТС ID</label>
+          <textarea id="session" required spellcheck="false" autocomplete="off"></textarea>
+          <div class="row"><button type="submit">Подключить аккаунт</button></div>
+        </form>
+      </details>
+    </section>
+    <section>
+      <h2>Доступ Home Assistant</h2>
+      <label class="detail" for="haConfig">Команды для configuration.yaml</label>
+      <textarea id="haConfig" rows="8" readonly spellcheck="false"></textarea>
+    </section>
+    <section class="span">
+      <div class="row"><h2>Журнал событий</h2><a href="ui/log">Скачать диагностический лог</a></div>
+      <ol id="events"></ol>
+    </section>
+  </div>
+</main>
+</body>
+</html>

@@ -1,0 +1,22 @@
+configuration:
+  log_level:
+    name: "Уровень журнала"
+    description: "Подробность сообщений в журнале приложения."
+  api_hostname:
+    name: "Внутреннее имя API"
+    description: "DNS-имя приложения во внутренней сети Home Assistant."
+  firebase_project_id:
+    name: "Firebase Project ID"
+    description: "Идентификатор проекта Firebase приложения VDome."
+  firebase_app_id:
+    name: "Firebase App ID"
+    description: "Идентификатор Android-приложения Firebase."
+  firebase_api_key:
+    name: "Firebase API key"
+    description: "API-ключ Firebase приложения VDome."
+  firebase_sender_id:
+    name: "Firebase Sender ID"
+    description: "Идентификатор отправителя FCM."
+  vdome_app_version:
+    name: "Версия приложения VDome"
+    description: "Версия Android-приложения, передаваемая при регистрации FCM."

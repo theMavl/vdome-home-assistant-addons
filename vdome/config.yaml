@@ -1,0 +1,55 @@
+name: "VDome"
+version: "0.1.0"
+slug: "vdome"
+description: "Открытие двери и автооткрытие для МТС VDome"
+url: "https://github.com/theMavl/vdome-home-assistant-addons/tree/main/vdome"
+
+arch:
+  - aarch64
+  - amd64
+
+stage: experimental
+startup: application
+boot: auto
+init: true
+timeout: 30
+tmpfs: true
+
+ingress: true
+ingress_port: 8080
+panel_icon: "mdi:door"
+panel_title: "VDome"
+panel_admin: true
+
+watchdog: "http://[HOST]:[PORT:8080]/healthz"
+
+ports:
+  "8080/tcp": null
+ports_description:
+  "8080/tcp": "VDome HTTP API (обычно публикация порта не требуется)"
+
+map:
+  - type: app_config
+    read_only: false
+
+environment:
+  VDOME_HA_ADDON: "1"
+
+options:
+  log_level: "info"
+  api_hostname: "63340071-vdome"
+
+schema:
+  log_level: "list(debug|info|warning|error)"
+  api_hostname: "str"
+  firebase_project_id: "str?"
+  firebase_app_id: "str?"
+  firebase_api_key: "password?"
+  firebase_sender_id: "str?"
+  vdome_app_version: "str?"
+
+backup: cold
+backup_exclude:
+  - "diagnostics.log*"
+
+image: "ghcr.io/themavl/vdome-addon"
