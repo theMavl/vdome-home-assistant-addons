@@ -8,6 +8,11 @@ const pushLabels = {
   configuration_required: 'Добавь параметры Firebase на вкладке «Конфигурация» и перезапусти приложение',
   registration_required: 'Требуется регистрация получателя FCM',
 };
+const mqttLabels = {
+  connected: 'MQTT подключён. Сущности VDome доступны в Home Assistant',
+  connecting: 'Подключаем MQTT', reconnecting: 'Восстанавливаем подключение MQTT',
+  unavailable: 'MQTT недоступен. Web UI продолжает работать', starting: 'Запускаем MQTT',
+};
 const eventLabels = {
   push_status: 'Состояние FCM', push_registration_accepted: 'Регистрация push принята',
   push_registration_reused: 'Подключена сохранённая регистрация FCM',
@@ -20,6 +25,7 @@ const eventLabels = {
   call_end_requested: 'Запрошено завершение звонка', call_end_result: 'Ответ на команду завершения',
   call_end_skipped: 'Завершение звонка пропущено',
   call_end_observed: 'Проверка звонка по журналу МТС', auto_hangup_setting: 'Настройка сброса звонка',
+  mqtt_status: 'Состояние MQTT', mqtt_command_error: 'Ошибка команды MQTT',
 };
 const skipLabels = {
   receiver_not_ready: 'Получатель ещё не готов', auto_open_disabled: 'Автооткрытие выключено',
@@ -47,6 +53,8 @@ function render(state) {
   element('mtsStatus').textContent = mtsLabels[state.mts] || state.mts;
   element('pushStatus').textContent = (pushLabels[state.push] || state.push) +
     (state.auto_open.enabled && !state.auto_open.active ? '. Автооткрытие приостановлено.' : '.');
+  const mqtt = state.mqtt || {status: 'unavailable', detail: 'Состояние MQTT неизвестно'};
+  element('mqttStatus').textContent = `${mqttLabels[mqtt.status] || mqtt.status}. ${mqtt.detail || ''}`.trim();
   element('registerFcm').disabled =
     state.push === 'configuration_required' || state.mts === 'login_required' || state.push_registering;
   element('lastWakeUp').textContent = state.last_wake_up ?

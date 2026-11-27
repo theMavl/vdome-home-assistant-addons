@@ -1,5 +1,5 @@
 name: "VDome"
-version: "0.1.1"
+version: "0.2.0"
 slug: "vdome"
 description: "Открытие двери и автооткрытие для МТС VDome"
 url: "https://github.com/theMavl/vdome-home-assistant-addons/tree/main/vdome"
@@ -28,6 +28,9 @@ map:
 
 environment:
   VDOME_HA_ADDON: "1"
+
+services:
+  - mqtt:want
 
 options:
   log_level: "info"

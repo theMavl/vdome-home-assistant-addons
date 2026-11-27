@@ -21,6 +21,7 @@ from .vdome_addon import load_addon_settings, request_access
 from .vdome_client import CallExpired, ConnectionLost, ReauthRequired, RejectedRequest, VdomeError
 from .vdome_client import VdomeSession, load_session, login_url, token_pair
 from .vdome_env import DEFAULT_DATA_DIR, FCM, FCM_PENDING, FCM_PREVIOUS, FIREBASE_KEYS, PROJECT_ROOT, EnvFile, encode
+from .vdome_mqtt import MqttBridge
 from .vdome_push import cached_fcm_token, connect_receiver, create_receiver, load_json, receiver_user_id, register_receiver
 
 
@@ -183,6 +184,8 @@ class Runtime:
         self.generation = 0
         self.registration_requested = False
         self.registering = False
+        self.mqtt = None
+        self.mqtt_status = {"status": "starting", "detail": "MQTT запускается"}
 
     def auto_rule(self):
         mode = self.store.get("auto_mode", "off")
@@ -206,7 +209,14 @@ class Runtime:
             "auto_open": {"mode": mode, "expires_at": expires_at, "enabled": enabled,
                           "ready": ready, "active": enabled and ready},
             "auto_hangup": self.store.get("auto_hangup", False),
+            "mqtt": dict(self.mqtt_status),
         }
+
+    def set_mqtt(self, status, detail):
+        value = {"status": status, "detail": detail}
+        if value != self.mqtt_status:
+            self.mqtt_status = value
+            self.store.event("mqtt_status", status=status, detail=detail)
 
     def set_fcm(self, status):
         if status != self.fcm_status:
@@ -415,6 +425,8 @@ class Runtime:
         except (ValueError, TypeError, OverflowError):
             timestamp = 0
         self.last_wake_up = time.time()
+        if self.mqtt is not None:
+            self.mqtt.publish_doorbell(self.last_wake_up)
         age = round(self.last_wake_up - timestamp, 3) if timestamp else None
         self.store.event("wake_up", message=message, panel=ref(panel_id), call=ref(session_id),
                          age_seconds=age, caller_fields=fields(caller), call_fields=fields(call))
@@ -643,10 +655,12 @@ def create_app(runtime, *, background=True, addon=None):
     app["addon"] = addon or load_addon_settings(runtime.env.path.parent, runtime.env, {})
 
     async def workers(_app):
+        runtime.mqtt = MqttBridge(runtime)
         tasks = [
             asyncio.create_task(runtime.load_initial_doors()),
             asyncio.create_task(runtime.run_fcm()),
             asyncio.create_task(runtime.receive_events()),
+            asyncio.create_task(runtime.mqtt.run()),
         ]
         try:
             yield
@@ -658,6 +672,7 @@ def create_app(runtime, *, background=True, addon=None):
             for task in checks:
                 task.cancel()
             await asyncio.gather(*checks, return_exceptions=True)
+            runtime.mqtt = None
 
     if background:
         app.cleanup_ctx.append(workers)

@@ -74,9 +74,14 @@
       </details>
     </section>
     <section>
-      <h2>Доступ Home Assistant</h2>
-      <label class="detail" for="haConfig">Команды для configuration.yaml</label>
-      <textarea id="haConfig" rows="8" readonly spellcheck="false"></textarea>
+      <h2>Home Assistant / MQTT</h2>
+      <p id="mqttStatus" class="detail">Подключаем MQTT…</p>
+      <p class="detail">Нативные сущности публикуются через MQTT Discovery и появляются в устройстве VDome автоматически.</p>
+      <details>
+        <summary>Устаревшая ручная REST-конфигурация</summary>
+        <label class="detail" for="haConfig">Совместимый фрагмент configuration.yaml</label>
+        <textarea id="haConfig" rows="8" readonly spellcheck="false"></textarea>
+      </details>
     </section>
     <section class="span">
       <div class="row"><h2>Журнал событий</h2><a href="ui/log">Скачать диагностический лог</a></div>
