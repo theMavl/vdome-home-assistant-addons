@@ -23,11 +23,13 @@ from .vdome_client import VdomeSession, load_session, login_url, token_pair
 from .vdome_env import DEFAULT_DATA_DIR, FCM, FCM_PENDING, FCM_PREVIOUS, FIREBASE_KEYS, PROJECT_ROOT, EnvFile, encode
 from .vdome_mqtt import MqttBridge
 from .vdome_push import cached_fcm_token, connect_receiver, create_receiver, load_json, receiver_user_id, register_receiver
+from .vdome_sip import SipCredentials, SipDecliner, SipFailure
 
 
 STATIC_DIR = PROJECT_ROOT / "static"
 MAX_CALL_AGE = 30
 CALL_END_DELAY = 1.5
+SIP_DECLINE_DELAY = 3.5
 CALL_END_CHECK_DELAYS = (2, 3, 5, 10, 15)
 AUTO_OPEN_WINDOW = 24 * 60 * 60
 AUTO_MODES = ("off", "once", "24h")
@@ -317,13 +319,28 @@ class Runtime:
             self.store.put(auto_hangup=enabled)
             self.store.event("auto_hangup_setting", enabled=enabled, source=source)
 
-    async def open(self, source, door, deadline=None, call=None):
-        operation = secrets.token_hex(8)
+    async def open(self, source, door, deadline=None, call=None, call_session=None, operation=None):
+        operation = operation or secrets.token_hex(8)
         self.store.event("open_requested", operation=operation, source=source, call=call,
                          panel=ref(door["intercomId"]), lock=door["lockNumber"])
         try:
-            await self.mts(lambda session: session.open_door(door["intercomId"], door["lockNumber"],
-                                                            deadline=deadline))
+            if isinstance(call_session, str) and call_session.strip():
+                try:
+                    await self.mts(lambda session: session.open_door_for_call(
+                        door["intercomId"], call_session, deadline=deadline
+                    ))
+                except RejectedRequest as error:
+                    if error.status not in (400, 404, 405, 409, 422):
+                        raise
+                    self.store.event("open_call_route_fallback", operation=operation,
+                                     http=error.status)
+                    await self.mts(lambda session: session.open_door(
+                        door["intercomId"], door["lockNumber"], deadline=deadline
+                    ))
+            else:
+                await self.mts(lambda session: session.open_door(
+                    door["intercomId"], door["lockNumber"], deadline=deadline
+                ))
         except VdomeError as error:
             status = "unknown" if isinstance(error, ConnectionLost) else "rejected"
             self.store.event("open_result", operation=operation, source=source, call=call,
@@ -332,22 +349,39 @@ class Runtime:
         self.store.event("open_result", operation=operation, source=source, call=call, result="accepted")
         return {"operation": operation, "result": "accepted"}
 
-    async def end_call(self, session_id, channel_id, operation, deadline):
-        if not isinstance(session_id, str) or not session_id.strip():
-            self.store.event("call_end_skipped", operation=operation, reason="missing_session_id")
-            return
+    async def end_call(self, session_id, channel_id, operation, deadline, sip=None, sip_task=None):
         await asyncio.sleep(CALL_END_DELAY)
-        call = ref(session_id)
+        valid_session = isinstance(session_id, str) and bool(session_id.strip())
+        call = ref(session_id) if valid_session else "-"
         requested_at = time.time()
-        self.store.event("call_end_requested", operation=operation, call=call)
-        try:
-            await self.mts(lambda session: session.end_call(session_id, deadline=deadline))
-        except VdomeError as error:
-            status = "unknown" if isinstance(error, ConnectionLost) else "rejected"
-            self.store.event("call_end_result", operation=operation, call=call,
-                             result=status, reason=type(error).__name__, http=getattr(error, "status", None))
+        if valid_session:
+            self.store.event("backend_unwanted_requested", operation=operation, call=call)
+            try:
+                await self.mts(lambda session: session.end_call(session_id, deadline=deadline))
+            except VdomeError as error:
+                status = "unknown" if isinstance(error, ConnectionLost) else "rejected"
+                self.store.event("backend_unwanted_result", operation=operation, call=call,
+                                 result=status, reason=type(error).__name__,
+                                 http=getattr(error, "status", None))
+            else:
+                self.store.event("backend_unwanted_result", operation=operation, call=call,
+                                 result="accepted")
         else:
-            self.store.event("call_end_result", operation=operation, call=call, result="accepted")
+            self.store.event("backend_unwanted_skipped", operation=operation,
+                             reason="missing_session_id")
+
+        await asyncio.sleep(SIP_DECLINE_DELAY)
+        if sip is not None and sip_task is not None:
+            sip.request_decline()
+            outcome = await sip_task
+            self.store.event("hangup_result", operation=operation, result=(
+                "confirmed" if outcome.confirmed else "unconfirmed"
+            ), transport="sip", reason=outcome.reason, sip_result=outcome.result)
+        else:
+            self.store.event("hangup_result", operation=operation, result="unconfirmed",
+                             transport="http_only", reason="sip_unavailable")
+
+        if valid_session:
             call_ids = {session_id}
             if isinstance(channel_id, str) and channel_id:
                 call_ids.add(channel_id)
@@ -418,6 +452,8 @@ class Runtime:
 
         caller = object_value(data.get("caller"))
         call = object_value(data.get("call"))
+        sip_server = object_value(data.get("sipServer"))
+        web_rtc = object_value(data.get("webRTC"))
         panel_id = caller.get("id")
         session_id = call.get("sessionId") or caller.get("sessionId")
         try:
@@ -429,7 +465,8 @@ class Runtime:
             self.mqtt.publish_doorbell(self.last_wake_up)
         age = round(self.last_wake_up - timestamp, 3) if timestamp else None
         self.store.event("wake_up", message=message, panel=ref(panel_id), call=ref(session_id),
-                         age_seconds=age, caller_fields=fields(caller), call_fields=fields(call))
+                         age_seconds=age, caller_fields=fields(caller), call_fields=fields(call),
+                         sip_fields=fields(sip_server), webrtc_fields=fields(web_rtc))
 
         async with self.lock:
             door = self.store.get("door")
@@ -464,13 +501,45 @@ class Runtime:
             deadline = timestamp + MAX_CALL_AGE
             if expires_at is not None:
                 deadline = min(deadline, expires_at)
+            operation = secrets.token_hex(8)
+            sip = None
+            sip_task = None
+            if self.store.get("auto_hangup", False):
+                try:
+                    credentials = SipCredentials.from_push(sip_server, web_rtc)
+                except SipFailure as error:
+                    self.store.event("sip_hangup_unavailable", operation=operation,
+                                     reason=error.reason)
+                else:
+                    sip = SipDecliner(
+                        credentials,
+                        expires_at=timestamp + MAX_CALL_AGE,
+                        event=lambda kind, **details: self.store.event(
+                            kind, operation=operation, **details
+                        ),
+                    )
+                    sip_task = asyncio.create_task(sip.run())
+                    self.call_checks.add(sip_task)
+                    sip_task.add_done_callback(self.call_checks.discard)
             try:
-                result = await self.open("push", door, deadline=deadline, call=key[:12])
+                result = await self.open(
+                    "push", door, deadline=deadline, call=key[:12],
+                    call_session=session_id, operation=operation,
+                )
             except VdomeError:
+                if sip is not None:
+                    sip.request_stop()
+                if sip_task is not None:
+                    sip_task.cancel()
+                    await asyncio.gather(sip_task, return_exceptions=True)
                 return
             if self.store.get("auto_hangup", False):
-                await self.end_call(session_id, call.get("channelId"), result["operation"],
-                                    timestamp + MAX_CALL_AGE)
+                task = asyncio.create_task(self.end_call(
+                    session_id, call.get("channelId"), result["operation"],
+                    timestamp + MAX_CALL_AGE, sip, sip_task,
+                ))
+                self.call_checks.add(task)
+                task.add_done_callback(self.call_checks.discard)
 
     async def receive_events(self):
         while True:

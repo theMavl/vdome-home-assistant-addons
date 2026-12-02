@@ -75,7 +75,7 @@ def load_session(env):
     return token_pair(tokens)
 
 
-def request(method, path, *, access_token=None, payload=None, expect_json=True):
+def request(method, path, *, access_token=None, payload=None, expect_json=True, extra_headers=None):
     request_id = str(uuid4())
     headers = {"Accept": "application/json"}
     if access_token is not None:
@@ -84,6 +84,13 @@ def request(method, path, *, access_token=None, payload=None, expect_json=True):
             "X-Device-Type": "ANDROID",
             "Request-Id": request_id,
         })
+    if extra_headers:
+        for name, value in extra_headers.items():
+            if name != "X-Call-Session-ID" or not isinstance(value, str) or not value or len(value) > 512:
+                raise VdomeError("Некорректный заголовок запроса VDome.")
+            if any(ord(char) < 32 or ord(char) == 127 for char in value):
+                raise VdomeError("Некорректный заголовок запроса VDome.")
+            headers[name] = value
     data = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
@@ -92,7 +99,8 @@ def request(method, path, *, access_token=None, payload=None, expect_json=True):
     req = Request(GATEWAY + path, method=method, headers=headers, data=data)
     route = path.partition("?")[0]
     if "/intercoms/" in route:
-        route = f"{DEVICES}/intercoms/{{panel}}/lock/{{number}}"
+        suffix = "/lock" if route.endswith("/lock") else "/lock/{number}"
+        route = f"{DEVICES}/intercoms/{{panel}}{suffix}"
     elif route.startswith(CALLS + "/"):
         route = f"{CALLS}/{{session}}/action/unwanted"
     elif "/users/" in route and not route.endswith("/self"):
@@ -125,13 +133,13 @@ class VdomeSession:
         self.tokens = tokens
         self.persist = persist
 
-    def call(self, method, path, *, payload=None, expect_json=True, deadline=None):
+    def call(self, method, path, *, payload=None, expect_json=True, deadline=None, extra_headers=None):
         if deadline is not None and time.time() >= deadline:
             raise CallExpired("Время автооткрытия по этому звонку истекло.")
         try:
             return request(
                 method, path, access_token=self.tokens["accessToken"],
-                payload=payload, expect_json=expect_json,
+                payload=payload, expect_json=expect_json, extra_headers=extra_headers,
             )
         except RejectedRequest as error:
             if error.status != 401:
@@ -153,7 +161,7 @@ class VdomeSession:
             raise CallExpired("Время автооткрытия по этому звонку истекло.")
         return request(
             method, path, access_token=self.tokens["accessToken"],
-            payload=payload, expect_json=expect_json,
+            payload=payload, expect_json=expect_json, extra_headers=extra_headers,
         )
 
     def list_doors(self):
@@ -185,6 +193,18 @@ class VdomeSession:
         self.call(
             "POST", f"{DEVICES}/intercoms/{panel}/lock/{lock_number}",
             payload={"action": "open"}, expect_json=False, deadline=deadline,
+        )
+
+    def open_door_for_call(self, intercom_id, session_id, *, deadline=None):
+        if intercom_id in ("", ".", ".."):
+            raise VdomeError("Укажи intercomId из списка дверей.")
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise VdomeError("Отсутствует ID сессии звонка.")
+        panel = quote(intercom_id, safe="")
+        self.call(
+            "POST", f"{DEVICES}/intercoms/{panel}/lock",
+            payload={"action": "open"}, expect_json=False, deadline=deadline,
+            extra_headers={"X-Call-Session-ID": session_id},
         )
 
     def end_call(self, session_id, *, deadline=None):

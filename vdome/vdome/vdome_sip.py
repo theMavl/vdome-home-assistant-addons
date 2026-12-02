@@ -1,0 +1,551 @@
+"""Minimal SIP-over-WebSocket user agent used to decline VDome calls.
+
+The VDome push contains short-lived SIP credentials.  This module deliberately
+implements only the transaction subset needed by the service: REGISTER,
+incoming INVITE, 180/486 responses, CANCEL and ACK.  Media is never accepted.
+"""
+
+import asyncio
+import hashlib
+import re
+import secrets
+import time
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit, urlunsplit
+
+
+DEFAULT_WEBSOCKET = "wss://webrtc.domofon.mts.ru/ws"
+MAX_SIP_MESSAGE = 64 * 1024
+REGISTER_EXPIRES = 600
+ACK_TIMEOUT = 5
+
+
+class SipFailure(Exception):
+    """A safe, non-secret reason why the narrow SIP flow could not continue."""
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
+def _clean(value, name, *, maximum=512):
+    if not isinstance(value, str) or not value or len(value) > maximum:
+        raise SipFailure(f"invalid_{name}")
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise SipFailure(f"invalid_{name}")
+    return value
+
+
+def _mapping(value):
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        import json
+
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def normalize_websocket(value):
+    value = value or DEFAULT_WEBSOCKET
+    value = _clean(value, "websocket", maximum=2048)
+    parsed = urlsplit(value)
+    scheme = {"https": "wss", "http": "ws"}.get(parsed.scheme.lower(), parsed.scheme.lower())
+    hostname = (parsed.hostname or "").lower()
+    if scheme != "wss" or not hostname:
+        raise SipFailure("invalid_websocket")
+    if hostname != "webrtc.domofon.mts.ru" and not hostname.endswith(".domofon.mts.ru"):
+        raise SipFailure("unexpected_websocket_host")
+    if parsed.username or parsed.password or parsed.fragment or parsed.query:
+        raise SipFailure("invalid_websocket")
+    path = parsed.path or "/ws"
+    return urlunsplit((scheme, parsed.netloc, path, "", ""))
+
+
+def normalize_domain(value):
+    value = _clean(value, "domain", maximum=255)
+    parsed = urlsplit("//" + value)
+    if (not parsed.hostname or parsed.username or parsed.password or parsed.path not in ("",)
+            or parsed.query or parsed.fragment):
+        raise SipFailure("invalid_domain")
+    try:
+        parsed.port
+    except ValueError:
+        raise SipFailure("invalid_domain") from None
+    return value
+
+
+@dataclass(frozen=True)
+class SipCredentials:
+    username: str
+    password: str = field(repr=False)
+    domain: str
+    websocket: str
+
+    @classmethod
+    def from_push(cls, sip_server, web_rtc):
+        sip_server = _mapping(sip_server)
+        web_rtc = _mapping(web_rtc)
+        username = _clean(sip_server.get("sip"), "username", maximum=256)
+        if any(char in username for char in "@<>") or any(char.isspace() for char in username):
+            raise SipFailure("invalid_username")
+        password = _clean(sip_server.get("secret"), "password", maximum=1024)
+        domain = normalize_domain(sip_server.get("ip"))
+        websocket = normalize_websocket(web_rtc.get("ws"))
+        return cls(username, password, domain, websocket)
+
+
+_COMPACT_HEADERS = {
+    "via": "v",
+    "from": "f",
+    "to": "t",
+    "call-id": "i",
+    "contact": "m",
+    "content-length": "l",
+    "content-type": "c",
+}
+
+
+@dataclass(frozen=True)
+class SipMessage:
+    start_line: str
+    headers: tuple
+    body: str = ""
+
+    def values(self, name):
+        names = {name.lower(), _COMPACT_HEADERS.get(name.lower())}
+        return [value for key, value in self.headers if key.lower() in names]
+
+    def value(self, name, default=None):
+        values = self.values(name)
+        return values[0] if values else default
+
+    @property
+    def method(self):
+        if self.start_line.startswith("SIP/2.0 "):
+            return None
+        return self.start_line.partition(" ")[0].upper()
+
+    @property
+    def status(self):
+        if not self.start_line.startswith("SIP/2.0 "):
+            return None
+        try:
+            return int(self.start_line.split(" ", 2)[1])
+        except (ValueError, IndexError):
+            return None
+
+
+def parse_message(raw):
+    if not isinstance(raw, str) or len(raw.encode("utf-8", errors="ignore")) > MAX_SIP_MESSAGE:
+        raise SipFailure("invalid_message")
+    head, separator, body = raw.replace("\r\n", "\n").partition("\n\n")
+    lines = head.split("\n")
+    if not lines or not lines[0].strip():
+        raise SipFailure("invalid_message")
+    unfolded = []
+    for line in lines[1:]:
+        if line.startswith((" ", "\t")) and unfolded:
+            key, value = unfolded[-1]
+            unfolded[-1] = (key, value + " " + line.strip())
+            continue
+        key, colon, value = line.partition(":")
+        if not colon or not key.strip():
+            raise SipFailure("invalid_message")
+        unfolded.append((key.strip(), value.strip()))
+    content_length = next(
+        (value for key, value in unfolded if key.lower() in ("content-length", "l")), "0"
+    )
+    try:
+        length = int(content_length)
+    except ValueError:
+        raise SipFailure("invalid_message") from None
+    if length < 0 or length > MAX_SIP_MESSAGE:
+        raise SipFailure("invalid_message")
+    if separator and len(body.encode("utf-8")) < length:
+        raise SipFailure("incomplete_message")
+    return SipMessage(lines[0].strip(), tuple(unfolded), body[:length] if separator else "")
+
+
+def _token(length=20):
+    return secrets.token_hex((length + 1) // 2)[:length]
+
+
+def _quote_digest(value):
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def parse_digest_challenge(value):
+    if not isinstance(value, str) or not value.lower().startswith("digest "):
+        raise SipFailure("unsupported_auth")
+    result = {}
+    text = value[7:]
+    for match in re.finditer(r"(?:^|,)\s*([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:\"((?:\\.|[^\"])*)\"|([^,\s]+))", text):
+        key = match.group(1).lower()
+        quoted = match.group(2)
+        result[key] = re.sub(r"\\(.)", r"\1", quoted) if quoted is not None else match.group(3)
+    if not result.get("realm") or not result.get("nonce"):
+        raise SipFailure("invalid_auth_challenge")
+    return result
+
+
+def digest_authorization(challenge, username, password, method, uri, nonce_count):
+    algorithm = challenge.get("algorithm", "MD5")
+    normalized = algorithm.upper()
+    base_algorithm = normalized.removesuffix("-SESS")
+    hash_function = {"MD5": hashlib.md5, "SHA-256": hashlib.sha256}.get(base_algorithm)
+    if hash_function is None:
+        raise SipFailure("unsupported_auth_algorithm")
+
+    def hashed(value):
+        return hash_function(value.encode()).hexdigest()
+
+    realm = challenge["realm"]
+    nonce = challenge["nonce"]
+    cnonce = _token(16)
+    ha1 = hashed(f"{username}:{realm}:{password}")
+    if normalized.endswith("-SESS"):
+        ha1 = hashed(f"{ha1}:{nonce}:{cnonce}")
+    ha2 = hashed(f"{method}:{uri}")
+    qops = [item.strip().lower() for item in challenge.get("qop", "").split(",") if item.strip()]
+    qop = "auth" if "auth" in qops else None
+    nc = f"{nonce_count:08x}"
+    response = hashed(f"{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}") if qop else hashed(
+        f"{ha1}:{nonce}:{ha2}"
+    )
+    values = [
+        f"username={_quote_digest(username)}",
+        f"realm={_quote_digest(realm)}",
+        f"nonce={_quote_digest(nonce)}",
+        f"uri={_quote_digest(uri)}",
+        f"response={_quote_digest(response)}",
+        f"algorithm={algorithm}",
+    ]
+    if challenge.get("opaque") is not None:
+        values.append(f"opaque={_quote_digest(challenge['opaque'])}")
+    if qop:
+        values.extend((f"qop={qop}", f"nc={nc}", f"cnonce={_quote_digest(cnonce)}"))
+    return "Digest " + ", ".join(values)
+
+
+def build_response(request, code, reason, *, to_tag, contact=None):
+    required = ("Via", "From", "To", "Call-ID", "CSeq")
+    if any(not request.values(name) for name in required):
+        raise SipFailure("invalid_request")
+    lines = [f"SIP/2.0 {code} {reason}"]
+    lines.extend(f"Via: {value}" for value in request.values("Via"))
+    lines.append(f"From: {request.value('From')}")
+    to_value = request.value("To")
+    if not re.search(r"(?:^|;)\s*tag=", to_value, re.IGNORECASE):
+        to_value += f";tag={to_tag}"
+    lines.extend((f"To: {to_value}", f"Call-ID: {request.value('Call-ID')}",
+                  f"CSeq: {request.value('CSeq')}"))
+    if contact and code not in (100, 200):
+        lines.append(f"Contact: <{contact}>")
+    if code in (180, 486, 487):
+        lines.append("Allow: ACK, INVITE, BYE, OPTIONS, CANCEL")
+    lines.extend(("User-Agent: vdome-service", "Content-Length: 0", "", ""))
+    return "\r\n".join(lines)
+
+
+@dataclass(frozen=True)
+class SipOutcome:
+    result: str
+    confirmed: bool
+    reason: str | None = None
+
+
+class SipDecliner:
+    """Register a temporary contact and decline one incoming INVITE."""
+
+    def __init__(self, credentials, *, expires_at, event=None):
+        self.credentials = credentials
+        self.expires_at = expires_at
+        self.event = event or (lambda _kind, **_details: None)
+        self.decline_requested = asyncio.Event()
+        self.stop_requested = asyncio.Event()
+        self.session = None
+        self.ws = None
+        self.registered = False
+        self.challenge = None
+        self.auth_header = "Authorization"
+        self.nonce_count = 0
+        self.cseq = 0
+        self.registration_call_id = f"{_token()}@vdome.invalid"
+        self.from_tag = _token(12)
+        self.to_tag = _token(12)
+        self.contact_id = _token(10)
+        self.contact_domain = f"{_token(12)}.invalid"
+        self.early_requests = []
+
+    @property
+    def account_uri(self):
+        return f"sip:{self.credentials.username}@{self.credentials.domain}"
+
+    @property
+    def registrar_uri(self):
+        return f"sip:{self.credentials.domain}"
+
+    @property
+    def contact_uri(self):
+        return f"sip:{self.contact_id}@{self.contact_domain};transport=ws"
+
+    def request_decline(self):
+        self.decline_requested.set()
+
+    def request_stop(self):
+        self.stop_requested.set()
+
+    def _emit(self, kind, **details):
+        self.event(kind, **details)
+
+    async def _open_websocket(self):
+        try:
+            import aiohttp
+        except ImportError:
+            raise SipFailure("aiohttp_unavailable") from None
+        self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None))
+        try:
+            self.ws = await self.session.ws_connect(
+                self.credentials.websocket,
+                protocols=("sip",),
+                origin="",
+                timeout=8,
+                heartbeat=15,
+                autoping=True,
+                max_msg_size=MAX_SIP_MESSAGE,
+            )
+        except Exception:
+            raise SipFailure("websocket_connect_failed") from None
+        if getattr(self.ws, "protocol", "sip") not in (None, "sip"):
+            raise SipFailure("websocket_protocol_mismatch")
+
+    async def _send(self, message):
+        try:
+            await self.ws.send_str(message)
+        except Exception:
+            raise SipFailure("websocket_send_failed") from None
+
+    async def _receive_raw(self, timeout):
+        try:
+            frame = await asyncio.wait_for(self.ws.receive(), timeout=max(0.01, timeout))
+        except TimeoutError:
+            raise
+        except Exception:
+            raise SipFailure("websocket_receive_failed") from None
+        kind = getattr(getattr(frame, "type", None), "name", str(getattr(frame, "type", "")))
+        if kind in ("TEXT", "1"):
+            return frame.data
+        if kind in ("BINARY", "2"):
+            try:
+                return frame.data.decode("utf-8")
+            except UnicodeError:
+                raise SipFailure("invalid_message") from None
+        if kind in ("CLOSE", "CLOSED", "CLOSING", "ERROR", "8", "257", "258"):
+            raise SipFailure("websocket_closed")
+        return ""
+
+    async def _receive_message(self, timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            raw = await self._receive_raw(deadline - time.monotonic())
+            if raw in ("\r\n", "\r\n\r\n", "\n", "\n\n"):
+                await self._send("\r\n")
+                continue
+            if not raw:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                continue
+            return parse_message(raw)
+
+    def _register_message(self, expires, challenge=None, auth_header="Authorization"):
+        self.cseq += 1
+        branch = "z9hG4bK" + _token(18)
+        lines = [
+            f"REGISTER {self.registrar_uri} SIP/2.0",
+            f"Via: SIP/2.0/WSS {self.contact_domain};branch={branch};rport",
+            "Max-Forwards: 70",
+            f"From: <{self.account_uri}>;tag={self.from_tag}",
+            f"To: <{self.account_uri}>",
+            f"Call-ID: {self.registration_call_id}",
+            f"CSeq: {self.cseq} REGISTER",
+            f"Contact: <{self.contact_uri}>;expires={expires}",
+            f"Expires: {expires}",
+            "User-Agent: vdome-service",
+        ]
+        if challenge is not None:
+            self.nonce_count += 1
+            lines.append(f"{auth_header}: " + digest_authorization(
+                challenge, self.credentials.username, self.credentials.password,
+                "REGISTER", self.registrar_uri, self.nonce_count,
+            ))
+        lines.extend(("Content-Length: 0", "", ""))
+        return "\r\n".join(lines), self.cseq
+
+    async def _registration_response(self, cseq, timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            message = await self._receive_message(deadline - time.monotonic())
+            if message.method:
+                if message.method == "OPTIONS":
+                    await self._send(build_response(message, 200, "OK", to_tag=self.to_tag))
+                else:
+                    self.early_requests.append(message)
+                continue
+            if message.value("Call-ID") != self.registration_call_id:
+                continue
+            if message.value("CSeq", "").strip().upper() != f"{cseq} REGISTER":
+                continue
+            return message
+
+    async def _register(self):
+        message, cseq = self._register_message(REGISTER_EXPIRES)
+        await self._send(message)
+        response = await self._registration_response(cseq, 8)
+        if response.status in (401, 407):
+            challenge_header = "WWW-Authenticate" if response.status == 401 else "Proxy-Authenticate"
+            value = response.value(challenge_header)
+            self.challenge = parse_digest_challenge(value)
+            self.auth_header = "Authorization" if response.status == 401 else "Proxy-Authorization"
+            message, cseq = self._register_message(
+                REGISTER_EXPIRES, self.challenge, self.auth_header
+            )
+            await self._send(message)
+            response = await self._registration_response(cseq, 8)
+        if response.status != 200:
+            raise SipFailure("registration_rejected")
+        self.registered = True
+
+    async def _unregister(self):
+        if not self.registered or self.ws is None or getattr(self.ws, "closed", False):
+            return
+        try:
+            message, cseq = self._register_message(0, self.challenge, self.auth_header)
+            await self._send(message)
+            await self._registration_response(cseq, 1.5)
+        except (SipFailure, TimeoutError):
+            pass
+        self.registered = False
+
+    async def _next_request(self, deadline):
+        while time.time() < deadline:
+            if self.stop_requested.is_set():
+                raise SipFailure("stopped")
+            if self.early_requests:
+                message = self.early_requests.pop(0)
+            else:
+                try:
+                    message = await self._receive_message(min(0.25, deadline - time.time()))
+                except TimeoutError:
+                    continue
+            if message.method == "OPTIONS":
+                await self._send(build_response(message, 200, "OK", to_tag=self.to_tag))
+                continue
+            if message.method:
+                return message
+        raise SipFailure("invite_timeout")
+
+    def _call_ref(self, message):
+        value = message.value("Call-ID", "")
+        return hashlib.sha256(value.encode()).hexdigest()[:12] if value else "-"
+
+    async def _wait_for_invite(self):
+        while True:
+            deadline = self.expires_at
+            try:
+                message = await self._next_request(min(deadline, time.time() + 0.25))
+            except SipFailure as error:
+                if error.reason == "invite_timeout" and time.time() < deadline:
+                    continue
+                raise
+            if message.method == "INVITE":
+                return message
+            if message.method == "CANCEL":
+                await self._send(build_response(message, 481, "Call/Transaction Does Not Exist",
+                                                to_tag=self.to_tag))
+
+    async def _remote_cancel(self, cancel, invite, call_ref):
+        await self._send(build_response(cancel, 200, "OK", to_tag=self.to_tag))
+        await self._send(build_response(invite, 487, "Request Terminated", to_tag=self.to_tag,
+                                        contact=self.contact_uri))
+        self._emit("sip_remote_cancel", call=call_ref, result="confirmed")
+        return SipOutcome("remote_cancel", True)
+
+    async def _wait_ack(self, invite, call_ref):
+        invite_cseq = invite.value("CSeq", "").partition(" ")[0]
+        deadline = time.time() + ACK_TIMEOUT
+        while time.time() < deadline:
+            try:
+                message = await self._next_request(deadline)
+            except SipFailure as error:
+                if error.reason == "invite_timeout":
+                    break
+                raise
+            if message.value("Call-ID") != invite.value("Call-ID"):
+                continue
+            if message.method == "ACK" and message.value("CSeq", "").partition(" ")[0] == invite_cseq:
+                self._emit("sip_decline_confirmed", call=call_ref, result="ack")
+                return SipOutcome("declined", True)
+            if message.method == "INVITE":
+                await self._send(build_response(message, 486, "Busy Here", to_tag=self.to_tag,
+                                                contact=self.contact_uri))
+            elif message.method == "CANCEL":
+                await self._send(build_response(message, 200, "OK", to_tag=self.to_tag))
+        self._emit("sip_decline_unconfirmed", call=call_ref, reason="ack_timeout")
+        return SipOutcome("declined", False, "ack_timeout")
+
+    async def _handle_invite(self, invite):
+        call_ref = self._call_ref(invite)
+        self._emit("sip_invite_received", call=call_ref)
+        await self._send(build_response(invite, 180, "Ringing", to_tag=self.to_tag,
+                                        contact=self.contact_uri))
+        self._emit("sip_ringing_sent", call=call_ref)
+        while time.time() < self.expires_at:
+            if self.stop_requested.is_set():
+                raise SipFailure("stopped")
+            if self.decline_requested.is_set():
+                await self._send(build_response(invite, 486, "Busy Here", to_tag=self.to_tag,
+                                                contact=self.contact_uri))
+                self._emit("sip_decline_sent", call=call_ref, code=486)
+                return await self._wait_ack(invite, call_ref)
+            try:
+                message = await self._receive_message(min(0.25, self.expires_at - time.time()))
+            except TimeoutError:
+                continue
+            if message.method == "CANCEL" and message.value("Call-ID") == invite.value("Call-ID"):
+                return await self._remote_cancel(message, invite, call_ref)
+            if message.method == "INVITE" and message.value("Call-ID") == invite.value("Call-ID"):
+                await self._send(build_response(message, 180, "Ringing", to_tag=self.to_tag,
+                                                contact=self.contact_uri))
+            elif message.method == "OPTIONS":
+                await self._send(build_response(message, 200, "OK", to_tag=self.to_tag))
+        raise SipFailure("call_expired")
+
+    async def run(self):
+        try:
+            self._emit("sip_connecting")
+            await self._open_websocket()
+            await self._register()
+            self._emit("sip_registered")
+            invite = await self._wait_for_invite()
+            return await self._handle_invite(invite)
+        except SipFailure as error:
+            if error.reason != "stopped":
+                self._emit("sip_hangup_unavailable", reason=error.reason)
+            return SipOutcome("unavailable", False, error.reason)
+        except TimeoutError:
+            self._emit("sip_hangup_unavailable", reason="timeout")
+            return SipOutcome("unavailable", False, "timeout")
+        finally:
+            await self._unregister()
+            if self.ws is not None and not getattr(self.ws, "closed", False):
+                try:
+                    await self.ws.close(code=1000, message=b"done")
+                except Exception:
+                    pass
+            if self.session is not None:
+                await self.session.close()

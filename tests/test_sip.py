@@ -1,0 +1,187 @@
+import asyncio
+import hashlib
+import time
+import unittest
+
+from vdome.vdome_sip import (
+    SipCredentials,
+    SipDecliner,
+    SipFailure,
+    build_response,
+    digest_authorization,
+    parse_digest_challenge,
+    parse_message,
+)
+
+
+class SipParsingTests(unittest.TestCase):
+    def test_push_credentials_are_normalized_without_exposing_password(self):
+        credentials = SipCredentials.from_push(
+            '{"sip":"alice","secret":"hidden","ip":"sip.example.net:5061"}',
+            '{"ws":"https://webrtc.domofon.mts.ru/ws"}',
+        )
+        self.assertEqual("alice", credentials.username)
+        self.assertEqual("sip.example.net:5061", credentials.domain)
+        self.assertEqual("wss://webrtc.domofon.mts.ru/ws", credentials.websocket)
+        self.assertNotIn("hidden", repr(credentials))
+
+    def test_untrusted_websocket_host_is_rejected(self):
+        with self.assertRaises(SipFailure) as raised:
+            SipCredentials.from_push(
+                {"sip": "alice", "secret": "hidden", "ip": "sip.example.net"},
+                {"ws": "wss://example.net/ws"},
+            )
+        self.assertEqual("unexpected_websocket_host", raised.exception.reason)
+
+    def test_message_parser_supports_compact_headers_and_body(self):
+        message = parse_message(
+            "INVITE sip:a@example SIP/2.0\r\n"
+            "v: SIP/2.0/WSS proxy;branch=z9\r\n"
+            "f: <sip:b@example>;tag=x\r\n"
+            "t: <sip:a@example>\r\n"
+            "i: call-1\r\n"
+            "CSeq: 1 INVITE\r\n"
+            "l: 4\r\n\r\ntest"
+        )
+        self.assertEqual("INVITE", message.method)
+        self.assertEqual("call-1", message.value("Call-ID"))
+        self.assertEqual("test", message.body)
+
+    def test_digest_without_qop_matches_rfc_formula(self):
+        challenge = parse_digest_challenge('Digest realm="door", nonce="abc", algorithm=MD5')
+        header = digest_authorization(challenge, "alice", "secret", "REGISTER", "sip:door", 1)
+        ha1 = hashlib.md5(b"alice:door:secret").hexdigest()
+        ha2 = hashlib.md5(b"REGISTER:sip:door").hexdigest()
+        expected = hashlib.md5(f"{ha1}:abc:{ha2}".encode()).hexdigest()
+        self.assertIn(f'response="{expected}"', header)
+
+    def test_busy_response_preserves_transaction_headers_and_adds_to_tag(self):
+        invite = parse_message(
+            "INVITE sip:a@example SIP/2.0\r\n"
+            "Via: SIP/2.0/WSS first;branch=z9\r\n"
+            "Via: SIP/2.0/WSS second;branch=z8\r\n"
+            "From: <sip:b@example>;tag=from\r\n"
+            "To: <sip:a@example>\r\n"
+            "Call-ID: call-1\r\nCSeq: 7 INVITE\r\nContent-Length: 0\r\n\r\n"
+        )
+        response = build_response(
+            invite, 486, "Busy Here", to_tag="local", contact="sip:x@invalid;transport=ws"
+        )
+        self.assertTrue(response.startswith("SIP/2.0 486 Busy Here\r\n"))
+        self.assertEqual(2, response.count("Via:"))
+        self.assertIn("To: <sip:a@example>;tag=local", response)
+        self.assertIn("CSeq: 7 INVITE", response)
+
+
+class _FrameType:
+    name = "TEXT"
+
+
+class _Frame:
+    type = _FrameType()
+
+    def __init__(self, data):
+        self.data = data
+
+
+def _response(request, status, reason, *extra):
+    lines = [
+        f"SIP/2.0 {status} {reason}",
+        *[f"Via: {value}" for value in request.values("Via")],
+        f"From: {request.value('From')}",
+        f"To: {request.value('To')};tag=server",
+        f"Call-ID: {request.value('Call-ID')}",
+        f"CSeq: {request.value('CSeq')}",
+        *extra,
+        "Content-Length: 0",
+        "",
+        "",
+    ]
+    return "\r\n".join(lines)
+
+
+class _FakeWebSocket:
+    protocol = "sip"
+
+    def __init__(self):
+        self.closed = False
+        self.frames = asyncio.Queue()
+        self.sent = []
+        self.invite_sent = False
+
+    async def send_str(self, raw):
+        self.sent.append(raw)
+        message = parse_message(raw)
+        if message.method == "REGISTER":
+            expires = message.value("Expires")
+            authorization = message.value("Authorization")
+            if expires != "0" and authorization is None:
+                await self.frames.put(_Frame(_response(
+                    message, 401, "Unauthorized",
+                    'WWW-Authenticate: Digest realm="door", nonce="nonce", algorithm=MD5, qop="auth"',
+                )))
+            else:
+                await self.frames.put(_Frame(_response(message, 200, "OK")))
+                if expires != "0" and not self.invite_sent:
+                    self.invite_sent = True
+                    await self.frames.put(_Frame(
+                        "INVITE sip:contact@invalid SIP/2.0\r\n"
+                        "Via: SIP/2.0/WSS proxy;branch=z9hG4bK-call\r\n"
+                        "From: <sip:panel@door>;tag=remote\r\n"
+                        "To: <sip:alice@door>\r\n"
+                        "Call-ID: incoming-call\r\n"
+                        "CSeq: 7 INVITE\r\n"
+                        "Content-Length: 0\r\n\r\n"
+                    ))
+        elif message.status == 486:
+            await self.frames.put(_Frame(
+                "ACK sip:contact@invalid SIP/2.0\r\n"
+                "Via: SIP/2.0/WSS proxy;branch=z9hG4bK-call\r\n"
+                "From: <sip:panel@door>;tag=remote\r\n"
+                "To: <sip:alice@door>;tag=local\r\n"
+                "Call-ID: incoming-call\r\n"
+                "CSeq: 7 ACK\r\n"
+                "Content-Length: 0\r\n\r\n"
+            ))
+
+    async def receive(self):
+        return await self.frames.get()
+
+    async def close(self, **_kwargs):
+        self.closed = True
+
+
+class _TestDecliner(SipDecliner):
+    async def _open_websocket(self):
+        self.ws = _FakeWebSocket()
+
+
+class SipFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_register_ring_decline_ack_and_unregister(self):
+        events = []
+        credentials = SipCredentials(
+            "alice", "secret", "door", "wss://webrtc.domofon.mts.ru/ws"
+        )
+        decliner = _TestDecliner(
+            credentials,
+            expires_at=time.time() + 10,
+            event=lambda kind, **details: events.append((kind, details)),
+        )
+        task = asyncio.create_task(decliner.run())
+        for _attempt in range(50):
+            if any(kind == "sip_ringing_sent" for kind, _details in events):
+                break
+            await asyncio.sleep(0)
+        decliner.request_decline()
+        outcome = await asyncio.wait_for(task, 2)
+        self.assertTrue(outcome.confirmed)
+        self.assertEqual("declined", outcome.result)
+        starts = [message.split("\r\n", 1)[0] for message in decliner.ws.sent]
+        self.assertIn("SIP/2.0 180 Ringing", starts)
+        self.assertIn("SIP/2.0 486 Busy Here", starts)
+        self.assertGreaterEqual(starts.count("REGISTER sip:door SIP/2.0"), 3)
+        self.assertIn("sip_decline_confirmed", [kind for kind, _details in events])
+
+
+if __name__ == "__main__":
+    unittest.main()
