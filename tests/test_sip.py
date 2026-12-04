@@ -70,7 +70,7 @@ class SipParsingTests(unittest.TestCase):
         expected = hashlib.md5(f"{ha1}:abc:{ha2}".encode()).hexdigest()
         self.assertIn(f'response="{expected}"', header)
 
-    def test_busy_response_preserves_transaction_headers_and_adds_to_tag(self):
+    def test_global_decline_preserves_transaction_headers_and_adds_to_tag(self):
         invite = parse_message(
             "INVITE sip:a@example SIP/2.0\r\n"
             "Via: SIP/2.0/WSS first;branch=z9\r\n"
@@ -80,9 +80,9 @@ class SipParsingTests(unittest.TestCase):
             "Call-ID: call-1\r\nCSeq: 7 INVITE\r\nContent-Length: 0\r\n\r\n"
         )
         response = build_response(
-            invite, 486, "Busy Here", to_tag="local", contact="sip:x@invalid;transport=ws"
+            invite, 600, "Busy Everywhere", to_tag="local", contact="sip:x@invalid;transport=ws"
         )
-        self.assertTrue(response.startswith("SIP/2.0 486 Busy Here\r\n"))
+        self.assertTrue(response.startswith("SIP/2.0 600 Busy Everywhere\r\n"))
         self.assertEqual(2, response.count("Via:"))
         self.assertIn("To: <sip:a@example>;tag=local", response)
         self.assertIn("CSeq: 7 INVITE", response)
@@ -148,7 +148,7 @@ class _FakeWebSocket:
                         "CSeq: 7 INVITE\r\n"
                         "Content-Length: 0\r\n\r\n"
                     ))
-        elif message.status == 486:
+        elif message.status == 600:
             await self.frames.put(_Frame(
                 "ACK sip:contact@invalid SIP/2.0\r\n"
                 "Via: SIP/2.0/WSS proxy;branch=z9hG4bK-call\r\n"
@@ -193,7 +193,7 @@ class SipFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("declined", outcome.result)
         starts = [message.split("\r\n", 1)[0] for message in decliner.ws.sent]
         self.assertIn("SIP/2.0 180 Ringing", starts)
-        self.assertIn("SIP/2.0 486 Busy Here", starts)
+        self.assertIn("SIP/2.0 600 Busy Everywhere", starts)
         self.assertGreaterEqual(starts.count("REGISTER sip:door SIP/2.0"), 3)
         self.assertIn("sip_decline_confirmed", [kind for kind, _details in events])
 

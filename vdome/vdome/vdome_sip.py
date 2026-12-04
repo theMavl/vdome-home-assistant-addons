@@ -2,7 +2,7 @@
 
 The VDome push contains short-lived SIP credentials.  This module deliberately
 implements only the transaction subset needed by the service: REGISTER,
-incoming INVITE, 180/486 responses, CANCEL and ACK.  Media is never accepted.
+incoming INVITE, 180/600 responses, CANCEL and ACK.  Media is never accepted.
 """
 
 import asyncio
@@ -259,7 +259,7 @@ def build_response(request, code, reason, *, to_tag, contact=None):
                   f"CSeq: {request.value('CSeq')}"))
     if contact and code not in (100, 200):
         lines.append(f"Contact: <{contact}>")
-    if code in (180, 486, 487):
+    if code in (180, 600, 487):
         lines.append("Allow: ACK, INVITE, BYE, OPTIONS, CANCEL")
     lines.extend(("User-Agent: vdome-service", "Content-Length: 0", "", ""))
     return "\r\n".join(lines)
@@ -504,7 +504,7 @@ class SipDecliner:
                 self._emit("sip_decline_confirmed", call=call_ref, result="ack")
                 return SipOutcome("declined", True)
             if message.method == "INVITE":
-                await self._send(build_response(message, 486, "Busy Here", to_tag=self.to_tag,
+                await self._send(build_response(message, 600, "Busy Everywhere", to_tag=self.to_tag,
                                                 contact=self.contact_uri))
             elif message.method == "CANCEL":
                 await self._send(build_response(message, 200, "OK", to_tag=self.to_tag))
@@ -521,9 +521,9 @@ class SipDecliner:
             if self.stop_requested.is_set():
                 raise SipFailure("stopped")
             if self.decline_requested.is_set():
-                await self._send(build_response(invite, 486, "Busy Here", to_tag=self.to_tag,
+                await self._send(build_response(invite, 600, "Busy Everywhere", to_tag=self.to_tag,
                                                 contact=self.contact_uri))
-                self._emit("sip_decline_sent", call=call_ref, code=486)
+                self._emit("sip_decline_sent", call=call_ref, code=600)
                 return await self._wait_ack(invite, call_ref)
             try:
                 message = await self._receive_message(min(0.25, self.expires_at - time.time()))
