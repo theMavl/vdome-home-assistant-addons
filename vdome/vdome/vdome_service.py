@@ -354,28 +354,35 @@ class Runtime:
         valid_session = isinstance(session_id, str) and bool(session_id.strip())
         call = ref(session_id) if valid_session else "-"
         requested_at = time.time()
-        if valid_session:
-            self.store.event("backend_unwanted_requested", operation=operation, call=call)
+        async def backend_unwanted(attempt):
+            self.store.event("backend_unwanted_requested", operation=operation, call=call,
+                             attempt=attempt)
             try:
                 await self.mts(lambda session: session.end_call(session_id, deadline=deadline))
             except VdomeError as error:
                 status = "unknown" if isinstance(error, ConnectionLost) else "rejected"
                 self.store.event("backend_unwanted_result", operation=operation, call=call,
+                                 attempt=attempt,
                                  result=status, reason=type(error).__name__,
                                  http=getattr(error, "status", None))
             else:
                 self.store.event("backend_unwanted_result", operation=operation, call=call,
-                                 result="accepted")
+                                 attempt=attempt, result="accepted")
+
+        if valid_session:
+            await backend_unwanted(1)
         else:
             self.store.event("backend_unwanted_skipped", operation=operation,
                              reason="missing_session_id")
 
         await asyncio.sleep(SIP_DECLINE_DELAY)
+        if valid_session:
+            await backend_unwanted(2)
         if sip is not None and sip_task is not None:
             sip.request_decline()
             outcome = await sip_task
             self.store.event("hangup_result", operation=operation, result=(
-                "confirmed" if outcome.confirmed else "unconfirmed"
+                "sip_acknowledged" if outcome.confirmed else "unconfirmed"
             ), transport="sip", reason=outcome.reason, sip_result=outcome.result)
         else:
             self.store.event("hangup_result", operation=operation, result="unconfirmed",

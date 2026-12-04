@@ -7,6 +7,7 @@ from vdome.vdome_sip import (
     SipCredentials,
     SipDecliner,
     SipFailure,
+    build_bye,
     build_response,
     digest_authorization,
     parse_digest_challenge,
@@ -86,6 +87,29 @@ class SipParsingTests(unittest.TestCase):
         self.assertEqual(2, response.count("Via:"))
         self.assertIn("To: <sip:a@example>;tag=local", response)
         self.assertIn("CSeq: 7 INVITE", response)
+        self.assertNotIn("Allow:", response)
+
+    def test_bye_matches_official_decline_transaction(self):
+        invite = parse_message(
+            "INVITE sip:a@example SIP/2.0\r\n"
+            "Via: SIP/2.0/WSS proxy;branch=z9hG4bK-call;rport\r\n"
+            "From: <sip:panel@door>;tag=remote\r\n"
+            "To: <sip:alice@door>\r\n"
+            "Call-ID: call-1\r\nCSeq: 7 INVITE\r\nContent-Length: 0\r\n\r\n"
+        )
+        bye = build_bye(
+            invite,
+            account_uri="sip:alice@door",
+            contact="sip:x@invalid;transport=ws",
+            contact_domain="local.invalid",
+            to_tag="local",
+        )
+        self.assertTrue(bye.startswith("BYE sip:alice@door SIP/2.0\r\n"))
+        self.assertIn("Via: SIP/2.0/WSS local.invalid;branch=z9hG4bK-call;rport", bye)
+        self.assertIn("From: <sip:alice@door>;tag=local", bye)
+        self.assertIn("To: <sip:panel@door>;tag=remote", bye)
+        self.assertIn("CSeq: 1 BYE", bye)
+        self.assertIn("Call-ID: call-1", bye)
 
 
 class _FrameType:
@@ -148,6 +172,8 @@ class _FakeWebSocket:
                         "CSeq: 7 INVITE\r\n"
                         "Content-Length: 0\r\n\r\n"
                     ))
+        elif message.method == "BYE":
+            await self.frames.put(_Frame(_response(message, 200, "OK")))
         elif message.status == 600:
             await self.frames.put(_Frame(
                 "ACK sip:contact@invalid SIP/2.0\r\n"
@@ -193,9 +219,16 @@ class SipFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("declined", outcome.result)
         starts = [message.split("\r\n", 1)[0] for message in decliner.ws.sent]
         self.assertIn("SIP/2.0 180 Ringing", starts)
+        self.assertIn("BYE sip:alice@door SIP/2.0", starts)
         self.assertIn("SIP/2.0 600 Busy Everywhere", starts)
+        self.assertIn("SIP/2.0 481 Dialog/Transaction Does Not Exist", starts)
+        self.assertLess(
+            starts.index("BYE sip:alice@door SIP/2.0"),
+            starts.index("SIP/2.0 600 Busy Everywhere"),
+        )
         self.assertGreaterEqual(starts.count("REGISTER sip:door SIP/2.0"), 3)
-        self.assertIn("sip_decline_confirmed", [kind for kind, _details in events])
+        self.assertIn("sip_bye_sent", [kind for kind, _details in events])
+        self.assertIn("sip_decline_acknowledged", [kind for kind, _details in events])
 
 
 if __name__ == "__main__":
