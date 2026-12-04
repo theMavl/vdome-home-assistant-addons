@@ -143,8 +143,16 @@ class SipMessage:
 def parse_message(raw):
     if not isinstance(raw, str) or len(raw.encode("utf-8", errors="ignore")) > MAX_SIP_MESSAGE:
         raise SipFailure("invalid_message")
-    head, separator, body = raw.replace("\r\n", "\n").partition("\n\n")
-    lines = head.split("\n")
+    if "\r\n\r\n" in raw:
+        head, body = raw.split("\r\n\r\n", 1)
+        has_body_separator = True
+    elif "\n\n" in raw:
+        head, body = raw.split("\n\n", 1)
+        has_body_separator = True
+    else:
+        head, body = raw, ""
+        has_body_separator = False
+    lines = head.replace("\r\n", "\n").split("\n")
     if not lines or not lines[0].strip():
         raise SipFailure("invalid_message")
     unfolded = []
@@ -166,9 +174,14 @@ def parse_message(raw):
         raise SipFailure("invalid_message") from None
     if length < 0 or length > MAX_SIP_MESSAGE:
         raise SipFailure("invalid_message")
-    if separator and len(body.encode("utf-8")) < length:
+    body_bytes = body.encode("utf-8")
+    if length and (not has_body_separator or len(body_bytes) < length):
         raise SipFailure("incomplete_message")
-    return SipMessage(lines[0].strip(), tuple(unfolded), body[:length] if separator else "")
+    try:
+        parsed_body = body_bytes[:length].decode("utf-8") if length else ""
+    except UnicodeError:
+        raise SipFailure("invalid_message") from None
+    return SipMessage(lines[0].strip(), tuple(unfolded), parsed_body)
 
 
 def _token(length=20):

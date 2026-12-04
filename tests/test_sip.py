@@ -47,6 +47,21 @@ class SipParsingTests(unittest.TestCase):
         self.assertEqual("call-1", message.value("Call-ID"))
         self.assertEqual("test", message.body)
 
+    def test_sdp_content_length_keeps_crlf_body_octets(self):
+        body = "v=0\r\ns=Вход\r\nt=0 0\r\n"
+        message = parse_message(
+            "INVITE sip:a@example SIP/2.0\r\n"
+            "Via: SIP/2.0/WSS proxy;branch=z9\r\n"
+            "From: <sip:b@example>;tag=x\r\n"
+            "To: <sip:a@example>\r\n"
+            "Call-ID: call-sdp\r\n"
+            "CSeq: 2 INVITE\r\n"
+            "Content-Type: application/sdp\r\n"
+            f"Content-Length: {len(body.encode('utf-8'))}\r\n\r\n"
+            + body
+        )
+        self.assertEqual(body, message.body)
+
     def test_digest_without_qop_matches_rfc_formula(self):
         challenge = parse_digest_challenge('Digest realm="door", nonce="abc", algorithm=MD5')
         header = digest_authorization(challenge, "alice", "secret", "REGISTER", "sip:door", 1)
