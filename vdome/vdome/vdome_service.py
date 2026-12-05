@@ -382,7 +382,7 @@ class Runtime:
             sip.request_decline()
             outcome = await sip_task
             self.store.event("hangup_result", operation=operation, result=(
-                "sip_acknowledged" if outcome.confirmed else "unconfirmed"
+                "sip_bye_confirmed" if outcome.confirmed else "unconfirmed"
             ), transport="sip", reason=outcome.reason, sip_result=outcome.result)
         else:
             self.store.event("hangup_result", operation=operation, result="unconfirmed",

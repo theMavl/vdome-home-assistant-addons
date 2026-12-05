@@ -1,9 +1,10 @@
-"""Minimal SIP-over-WebSocket user agent used to decline VDome calls.
+"""Minimal SIP-over-WebSocket user agent used to end VDome calls.
 
 The VDome push contains short-lived SIP credentials.  This module deliberately
 implements only the transaction subset needed by the service: REGISTER,
-incoming INVITE, BYE, 180/600/481 responses, CANCEL and ACK.  Media is never
-accepted.
+incoming INVITE, a no-media 200 answer, ACK, BYE and CANCEL.  No RTP media is
+opened: every offered stream is rejected in the SDP answer before the dialog is
+ended with BYE.
 """
 
 import asyncio
@@ -19,6 +20,7 @@ DEFAULT_WEBSOCKET = "wss://webrtc.domofon.mts.ru/ws"
 MAX_SIP_MESSAGE = 64 * 1024
 REGISTER_EXPIRES = 600
 ACK_TIMEOUT = 5
+BYE_TIMEOUT = 5
 SIP_USER_AGENT = "mts-ndv-ua/sip/android/1.0"
 
 
@@ -253,7 +255,8 @@ def _with_tag(value, tag):
     return value
 
 
-def build_response(request, code, reason, *, to_tag, contact=None):
+def build_response(request, code, reason, *, to_tag, contact=None, body="",
+                   content_type=None):
     required = ("Via", "From", "To", "Call-ID", "CSeq")
     if any(not request.values(name) for name in required):
         raise SipFailure("invalid_request")
@@ -269,32 +272,93 @@ def build_response(request, code, reason, *, to_tag, contact=None):
     lines.append("Expires: 600")
     if code == 180:
         lines.append("Allow: ACK, INVITE, BYE, OPTIONS, CANCEL")
-    lines.extend((f"User-Agent: {SIP_USER_AGENT}", "Content-Length: 0", "", ""))
+    if body and not content_type:
+        raise SipFailure("missing_content_type")
+    if content_type:
+        lines.append(f"Content-Type: {content_type}")
+    lines.extend((f"User-Agent: {SIP_USER_AGENT}",
+                  f"Content-Length: {len(body.encode('utf-8'))}", "", body))
     return "\r\n".join(lines)
+
+
+def build_inactive_sdp(offer):
+    """Build a valid SDP answer which rejects every offered media stream."""
+    if not isinstance(offer, str) or not offer:
+        raise SipFailure("missing_sdp_offer")
+    lines = offer.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    media = []
+    mids = []
+    current = None
+    for line in lines:
+        if line.startswith("m="):
+            parts = line[2:].split()
+            if len(parts) < 4 or not parts[0] or not parts[2]:
+                raise SipFailure("invalid_sdp_offer")
+            current = [parts[0], "0", *parts[2:]]
+            media.append(current)
+        elif line.startswith("a=mid:") and current is not None:
+            mid = line[6:].strip()
+            if mid and not any(char.isspace() for char in mid):
+                mids.append((len(media) - 1, mid))
+    if not media:
+        raise SipFailure("invalid_sdp_offer")
+
+    session_id = secrets.randbelow(9_000_000_000) + 1_000_000_000
+    answer = [
+        "v=0",
+        f"o=- {session_id} 1 IN IP4 0.0.0.0",
+        "s=VDome",
+        "c=IN IP4 0.0.0.0",
+        "t=0 0",
+    ]
+    mids_by_media = dict(mids)
+    if mids:
+        answer.append("a=group:BUNDLE " + " ".join(mid for _index, mid in mids))
+    for index, parts in enumerate(media):
+        answer.append("m=" + " ".join(parts))
+        if index in mids_by_media:
+            answer.append("a=mid:" + mids_by_media[index])
+        answer.append("a=inactive")
+    return "\r\n".join(answer) + "\r\n"
+
+
+def _header_uri(value):
+    if not isinstance(value, str):
+        return None
+    match = re.search(r"<\s*([^>\s]+)\s*>", value)
+    uri = match.group(1) if match else value.split(";", 1)[0].strip()
+    if not uri.lower().startswith(("sip:", "sips:")):
+        return None
+    try:
+        return _clean(uri, "sip_uri", maximum=1024)
+    except SipFailure:
+        return None
 
 
 def build_bye(invite, *, account_uri, contact, contact_domain, to_tag, cseq=1):
     required = ("Via", "From", "To", "Call-ID", "CSeq")
     if any(not invite.values(name) for name in required):
         raise SipFailure("invalid_request")
-    via = invite.value("Via")
-    match = re.search(r"(?:^|;)\s*branch=([^;\s]+)", via, re.IGNORECASE)
-    branch = match.group(1) if match else "z9hG4bK" + _token(18)
+    remote_target = _header_uri(invite.value("Contact")) or account_uri
+    branch = "z9hG4bK" + _token(18)
     lines = [
-        f"BYE {account_uri} SIP/2.0",
+        f"BYE {remote_target} SIP/2.0",
         f"Via: SIP/2.0/WSS {contact_domain};branch={branch};rport",
         "Max-Forwards: 70",
+    ]
+    lines.extend(f"Route: {_clean(value, 'route', maximum=2048)}"
+                 for value in invite.values("Record-Route"))
+    lines.extend([
         f"From: {_with_tag(invite.value('To'), to_tag)}",
         f"To: {invite.value('From')}",
         f"Contact: <{contact}>",
         f"CSeq: {cseq} BYE",
         f"Call-ID: {invite.value('Call-ID')}",
-        "Expires: 200",
         f"User-Agent: {SIP_USER_AGENT}",
         "Content-Length: 0",
         "",
         "",
-    ]
+    ])
     return "\r\n".join(lines)
 
 
@@ -306,7 +370,7 @@ class SipOutcome:
 
 
 class SipDecliner:
-    """Register a temporary contact and decline one incoming INVITE."""
+    """Register a temporary contact, answer one INVITE, then end it with BYE."""
 
     def __init__(self, credentials, *, expires_at, event=None):
         self.credentials = credentials
@@ -528,7 +592,7 @@ class SipDecliner:
         self._emit("sip_remote_cancel", call=call_ref, result="confirmed")
         return SipOutcome("remote_cancel", True)
 
-    async def _wait_ack(self, invite, call_ref):
+    async def _wait_answer_ack(self, invite, call_ref, answer):
         invite_cseq = invite.value("CSeq", "").partition(" ")[0]
         deadline = time.time() + ACK_TIMEOUT
         while time.time() < deadline:
@@ -541,20 +605,40 @@ class SipDecliner:
             if message.value("Call-ID") != invite.value("Call-ID"):
                 continue
             if message.method == "ACK" and message.value("CSeq", "").partition(" ")[0] == invite_cseq:
-                await self._send(build_response(
-                    message, 481, "Dialog/Transaction Does Not Exist", to_tag=self.to_tag,
-                    contact=self.contact_uri,
-                ))
-                self._emit("sip_decline_acknowledged", call=call_ref, result="ack")
-                return SipOutcome("declined", True)
+                self._emit("sip_answer_acknowledged", call=call_ref, result="ack")
+                return True
             if message.method == "INVITE":
-                await self._send(build_response(message, 600, "Busy Everywhere", to_tag=self.to_tag,
-                                                contact=self.contact_uri))
+                await self._send(answer)
             elif message.method == "CANCEL":
+                await self._send(build_response(message, 481, "Call/Transaction Does Not Exist",
+                                                to_tag=self.to_tag,
+                                                contact=self.contact_uri))
+        self._emit("sip_answer_unconfirmed", call=call_ref, reason="ack_timeout")
+        return False
+
+    async def _wait_bye_result(self, invite, call_ref, bye_cseq):
+        deadline = time.time() + BYE_TIMEOUT
+        while time.time() < deadline:
+            try:
+                message = await self._receive_message(deadline - time.time())
+            except TimeoutError:
+                break
+            if message.value("Call-ID") != invite.value("Call-ID"):
+                continue
+            if message.status is not None and message.value("CSeq", "").strip().upper() == f"{bye_cseq} BYE":
+                ended = 200 <= message.status < 300 or message.status == 481
+                self._emit("sip_bye_result", call=call_ref, status=message.status,
+                           result="ended" if ended else "rejected")
+                return SipOutcome("answered_and_ended", ended,
+                                  None if ended else "bye_rejected")
+            if message.method == "BYE":
                 await self._send(build_response(message, 200, "OK", to_tag=self.to_tag,
                                                 contact=self.contact_uri))
-        self._emit("sip_decline_unconfirmed", call=call_ref, reason="ack_timeout")
-        return SipOutcome("declined", False, "ack_timeout")
+                self._emit("sip_bye_result", call=call_ref, status=200, result="remote_bye")
+                return SipOutcome("answered_and_ended", True)
+        self._emit("sip_bye_result", call=call_ref, result="unconfirmed",
+                   reason="bye_timeout")
+        return SipOutcome("answered_and_ended", False, "bye_timeout")
 
     async def _handle_invite(self, invite):
         call_ref = self._call_ref(invite)
@@ -566,18 +650,28 @@ class SipDecliner:
             if self.stop_requested.is_set():
                 raise SipFailure("stopped")
             if self.decline_requested.is_set():
+                if invite.value("Content-Type", "").split(";", 1)[0].strip().lower() != "application/sdp":
+                    raise SipFailure("missing_sdp_offer")
+                sdp_answer = build_inactive_sdp(invite.body)
+                answer = build_response(
+                    invite, 200, "OK", to_tag=self.to_tag, contact=self.contact_uri,
+                    body=sdp_answer, content_type="application/sdp",
+                )
+                await self._send(answer)
+                self._emit("sip_answer_sent", call=call_ref, code=200, media="inactive")
+                if not await self._wait_answer_ack(invite, call_ref, answer):
+                    return SipOutcome("answered", False, "ack_timeout")
+                bye_cseq = 1
                 await self._send(build_bye(
                     invite,
                     account_uri=self.account_uri,
                     contact=self.contact_uri,
                     contact_domain=self.contact_domain,
                     to_tag=self.to_tag,
+                    cseq=bye_cseq,
                 ))
                 self._emit("sip_bye_sent", call=call_ref)
-                await self._send(build_response(invite, 600, "Busy Everywhere", to_tag=self.to_tag,
-                                                contact=self.contact_uri))
-                self._emit("sip_decline_sent", call=call_ref, code=600)
-                return await self._wait_ack(invite, call_ref)
+                return await self._wait_bye_result(invite, call_ref, bye_cseq)
             try:
                 message = await self._receive_message(min(0.25, self.expires_at - time.time()))
             except TimeoutError:
@@ -588,7 +682,9 @@ class SipDecliner:
                 await self._send(build_response(message, 180, "Ringing", to_tag=self.to_tag,
                                                 contact=self.contact_uri))
             elif message.method == "OPTIONS":
-                await self._send(build_response(message, 200, "OK", to_tag=self.to_tag))
+                await self._send(build_response(message, 405, "Method Not Allowed",
+                                                to_tag=self.to_tag,
+                                                contact=self.contact_uri))
         raise SipFailure("call_expired")
 
     async def run(self):

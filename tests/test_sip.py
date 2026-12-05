@@ -8,6 +8,7 @@ from vdome.vdome_sip import (
     SipDecliner,
     SipFailure,
     build_bye,
+    build_inactive_sdp,
     build_response,
     digest_authorization,
     parse_digest_challenge,
@@ -89,12 +90,14 @@ class SipParsingTests(unittest.TestCase):
         self.assertIn("CSeq: 7 INVITE", response)
         self.assertNotIn("Allow:", response)
 
-    def test_bye_matches_official_decline_transaction(self):
+    def test_bye_uses_confirmed_dialog_target_route_and_new_branch(self):
         invite = parse_message(
             "INVITE sip:a@example SIP/2.0\r\n"
             "Via: SIP/2.0/WSS proxy;branch=z9hG4bK-call;rport\r\n"
             "From: <sip:panel@door>;tag=remote\r\n"
             "To: <sip:alice@door>\r\n"
+            "Contact: <sip:panel@remote.example;transport=ws>\r\n"
+            "Record-Route: <sip:proxy@door;lr>\r\n"
             "Call-ID: call-1\r\nCSeq: 7 INVITE\r\nContent-Length: 0\r\n\r\n"
         )
         bye = build_bye(
@@ -104,12 +107,33 @@ class SipParsingTests(unittest.TestCase):
             contact_domain="local.invalid",
             to_tag="local",
         )
-        self.assertTrue(bye.startswith("BYE sip:alice@door SIP/2.0\r\n"))
-        self.assertIn("Via: SIP/2.0/WSS local.invalid;branch=z9hG4bK-call;rport", bye)
+        self.assertTrue(bye.startswith("BYE sip:panel@remote.example;transport=ws SIP/2.0\r\n"))
+        self.assertRegex(bye, r"Via: SIP/2.0/WSS local\.invalid;branch=z9hG4bK[0-9a-f]+;rport")
+        self.assertNotIn("branch=z9hG4bK-call", bye)
+        self.assertIn("Route: <sip:proxy@door;lr>", bye)
         self.assertIn("From: <sip:alice@door>;tag=local", bye)
         self.assertIn("To: <sip:panel@door>;tag=remote", bye)
         self.assertIn("CSeq: 1 BYE", bye)
         self.assertIn("Call-ID: call-1", bye)
+
+    def test_inactive_sdp_rejects_all_media_without_network_candidates(self):
+        answer = build_inactive_sdp(
+            "v=0\r\n"
+            "o=- 1 1 IN IP4 192.0.2.1\r\n"
+            "s=-\r\n"
+            "t=0 0\r\n"
+            "a=group:BUNDLE 0 1\r\n"
+            "m=audio 49170 UDP/TLS/RTP/SAVPF 111 0\r\n"
+            "a=mid:0\r\n"
+            "a=ice-ufrag:secret\r\n"
+            "m=video 51372 UDP/TLS/RTP/SAVPF 96\r\n"
+            "a=mid:1\r\n"
+        )
+        self.assertIn("m=audio 0 UDP/TLS/RTP/SAVPF 111 0\r\n", answer)
+        self.assertIn("m=video 0 UDP/TLS/RTP/SAVPF 96\r\n", answer)
+        self.assertEqual(2, answer.count("a=inactive\r\n"))
+        self.assertNotIn("ice-ufrag", answer)
+        self.assertNotIn("192.0.2.1", answer)
 
 
 class _FrameType:
@@ -164,17 +188,28 @@ class _FakeWebSocket:
                 if expires != "0" and not self.invite_sent:
                     self.invite_sent = True
                     await self.frames.put(_Frame(
+                        (lambda body:
                         "INVITE sip:contact@invalid SIP/2.0\r\n"
                         "Via: SIP/2.0/WSS proxy;branch=z9hG4bK-call\r\n"
                         "From: <sip:panel@door>;tag=remote\r\n"
                         "To: <sip:alice@door>\r\n"
+                        "Contact: <sip:panel@door;transport=ws>\r\n"
                         "Call-ID: incoming-call\r\n"
                         "CSeq: 7 INVITE\r\n"
-                        "Content-Length: 0\r\n\r\n"
+                        "Content-Type: application/sdp\r\n"
+                        f"Content-Length: {len(body.encode('utf-8'))}\r\n\r\n"
+                        + body)(
+                            "v=0\r\n"
+                            "o=- 1 1 IN IP4 192.0.2.1\r\n"
+                            "s=-\r\n"
+                            "t=0 0\r\n"
+                            "m=audio 49170 UDP/TLS/RTP/SAVPF 111\r\n"
+                            "a=mid:0\r\n"
+                        )
                     ))
         elif message.method == "BYE":
             await self.frames.put(_Frame(_response(message, 200, "OK")))
-        elif message.status == 600:
+        elif message.status == 200 and message.value("CSeq", "").endswith(" INVITE"):
             await self.frames.put(_Frame(
                 "ACK sip:contact@invalid SIP/2.0\r\n"
                 "Via: SIP/2.0/WSS proxy;branch=z9hG4bK-call\r\n"
@@ -198,7 +233,7 @@ class _TestDecliner(SipDecliner):
 
 
 class SipFlowTests(unittest.IsolatedAsyncioTestCase):
-    async def test_register_ring_decline_ack_and_unregister(self):
+    async def test_register_ring_answer_ack_bye_and_unregister(self):
         events = []
         credentials = SipCredentials(
             "alice", "secret", "door", "wss://webrtc.domofon.mts.ru/ws"
@@ -216,19 +251,20 @@ class SipFlowTests(unittest.IsolatedAsyncioTestCase):
         decliner.request_decline()
         outcome = await asyncio.wait_for(task, 2)
         self.assertTrue(outcome.confirmed)
-        self.assertEqual("declined", outcome.result)
+        self.assertEqual("answered_and_ended", outcome.result)
         starts = [message.split("\r\n", 1)[0] for message in decliner.ws.sent]
         self.assertIn("SIP/2.0 180 Ringing", starts)
-        self.assertIn("BYE sip:alice@door SIP/2.0", starts)
-        self.assertIn("SIP/2.0 600 Busy Everywhere", starts)
-        self.assertIn("SIP/2.0 481 Dialog/Transaction Does Not Exist", starts)
+        self.assertIn("SIP/2.0 200 OK", starts)
+        self.assertIn("BYE sip:panel@door;transport=ws SIP/2.0", starts)
+        self.assertNotIn("SIP/2.0 600 Busy Everywhere", starts)
         self.assertLess(
-            starts.index("BYE sip:alice@door SIP/2.0"),
-            starts.index("SIP/2.0 600 Busy Everywhere"),
+            starts.index("SIP/2.0 200 OK"),
+            starts.index("BYE sip:panel@door;transport=ws SIP/2.0"),
         )
         self.assertGreaterEqual(starts.count("REGISTER sip:door SIP/2.0"), 3)
         self.assertIn("sip_bye_sent", [kind for kind, _details in events])
-        self.assertIn("sip_decline_acknowledged", [kind for kind, _details in events])
+        self.assertIn("sip_answer_acknowledged", [kind for kind, _details in events])
+        self.assertIn("sip_bye_result", [kind for kind, _details in events])
 
 
 if __name__ == "__main__":
