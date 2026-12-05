@@ -2,9 +2,9 @@
 
 The VDome push contains short-lived SIP credentials.  This module deliberately
 implements only the transaction subset needed by the service: REGISTER,
-incoming INVITE, a no-media 200 answer, ACK, BYE and CANCEL.  No RTP media is
-opened: every offered stream is rejected in the SDP answer before the dialog is
-ended with BYE.
+incoming INVITE, a no-media 200 answer, ACK, BYE and CANCEL.  A real WebRTC
+answer is generated so the SIP server accepts the dialog, but every transceiver
+is inactive and no local media track is attached before the dialog is ended.
 """
 
 import asyncio
@@ -281,45 +281,39 @@ def build_response(request, code, reason, *, to_tag, contact=None, body="",
     return "\r\n".join(lines)
 
 
-def build_inactive_sdp(offer):
-    """Build a valid SDP answer which rejects every offered media stream."""
+async def create_inactive_webrtc_answer(offer):
+    """Create an ICE/DTLS-capable SDP answer without attaching media tracks."""
     if not isinstance(offer, str) or not offer:
         raise SipFailure("missing_sdp_offer")
-    lines = offer.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    media = []
-    mids = []
-    current = None
-    for line in lines:
-        if line.startswith("m="):
-            parts = line[2:].split()
-            if len(parts) < 4 or not parts[0] or not parts[2]:
-                raise SipFailure("invalid_sdp_offer")
-            current = [parts[0], "0", *parts[2:]]
-            media.append(current)
-        elif line.startswith("a=mid:") and current is not None:
-            mid = line[6:].strip()
-            if mid and not any(char.isspace() for char in mid):
-                mids.append((len(media) - 1, mid))
-    if not media:
-        raise SipFailure("invalid_sdp_offer")
+    try:
+        from aiortc import (
+            RTCConfiguration,
+            RTCPeerConnection,
+            RTCSessionDescription,
+        )
+    except ImportError:
+        raise SipFailure("webrtc_unavailable") from None
 
-    session_id = secrets.randbelow(9_000_000_000) + 1_000_000_000
-    answer = [
-        "v=0",
-        f"o=- {session_id} 1 IN IP4 0.0.0.0",
-        "s=VDome",
-        "c=IN IP4 0.0.0.0",
-        "t=0 0",
-    ]
-    mids_by_media = dict(mids)
-    if mids:
-        answer.append("a=group:BUNDLE " + " ".join(mid for _index, mid in mids))
-    for index, parts in enumerate(media):
-        answer.append("m=" + " ".join(parts))
-        if index in mids_by_media:
-            answer.append("a=mid:" + mids_by_media[index])
-        answer.append("a=inactive")
-    return "\r\n".join(answer) + "\r\n"
+    peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+    try:
+        await peer.setRemoteDescription(RTCSessionDescription(sdp=offer, type="offer"))
+        transceivers = peer.getTransceivers()
+        if not transceivers:
+            raise SipFailure("invalid_sdp_offer")
+        for transceiver in transceivers:
+            transceiver.direction = "inactive"
+        answer = await peer.createAnswer()
+        await peer.setLocalDescription(answer)
+        local = peer.localDescription
+        if local is None or not local.sdp:
+            raise SipFailure("webrtc_answer_failed")
+        return peer, local.sdp
+    except SipFailure:
+        await peer.close()
+        raise
+    except Exception:
+        await peer.close()
+        raise SipFailure("webrtc_answer_failed") from None
 
 
 def _header_uri(value):
@@ -652,26 +646,32 @@ class SipDecliner:
             if self.decline_requested.is_set():
                 if invite.value("Content-Type", "").split(";", 1)[0].strip().lower() != "application/sdp":
                     raise SipFailure("missing_sdp_offer")
-                sdp_answer = build_inactive_sdp(invite.body)
-                answer = build_response(
-                    invite, 200, "OK", to_tag=self.to_tag, contact=self.contact_uri,
-                    body=sdp_answer, content_type="application/sdp",
-                )
-                await self._send(answer)
-                self._emit("sip_answer_sent", call=call_ref, code=200, media="inactive")
-                if not await self._wait_answer_ack(invite, call_ref, answer):
-                    return SipOutcome("answered", False, "ack_timeout")
-                bye_cseq = 1
-                await self._send(build_bye(
-                    invite,
-                    account_uri=self.account_uri,
-                    contact=self.contact_uri,
-                    contact_domain=self.contact_domain,
-                    to_tag=self.to_tag,
-                    cseq=bye_cseq,
-                ))
-                self._emit("sip_bye_sent", call=call_ref)
-                return await self._wait_bye_result(invite, call_ref, bye_cseq)
+                peer, sdp_answer = await create_inactive_webrtc_answer(invite.body)
+                try:
+                    answer = build_response(
+                        invite, 200, "OK", to_tag=self.to_tag, contact=self.contact_uri,
+                        body=sdp_answer, content_type="application/sdp",
+                    )
+                    await self._send(answer)
+                    self._emit(
+                        "sip_answer_sent", call=call_ref, code=200,
+                        media="inactive", transport="ice_dtls",
+                    )
+                    if not await self._wait_answer_ack(invite, call_ref, answer):
+                        return SipOutcome("answered", False, "ack_timeout")
+                    bye_cseq = 1
+                    await self._send(build_bye(
+                        invite,
+                        account_uri=self.account_uri,
+                        contact=self.contact_uri,
+                        contact_domain=self.contact_domain,
+                        to_tag=self.to_tag,
+                        cseq=bye_cseq,
+                    ))
+                    self._emit("sip_bye_sent", call=call_ref)
+                    return await self._wait_bye_result(invite, call_ref, bye_cseq)
+                finally:
+                    await peer.close()
             try:
                 message = await self._receive_message(min(0.25, self.expires_at - time.time()))
             except TimeoutError:

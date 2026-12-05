@@ -1,15 +1,19 @@
 import asyncio
 import hashlib
+import importlib.util
+import sys
 import time
+import types
 import unittest
+from unittest.mock import patch
 
 from vdome.vdome_sip import (
     SipCredentials,
     SipDecliner,
     SipFailure,
     build_bye,
-    build_inactive_sdp,
     build_response,
+    create_inactive_webrtc_answer,
     digest_authorization,
     parse_digest_challenge,
     parse_message,
@@ -116,26 +120,6 @@ class SipParsingTests(unittest.TestCase):
         self.assertIn("CSeq: 1 BYE", bye)
         self.assertIn("Call-ID: call-1", bye)
 
-    def test_inactive_sdp_rejects_all_media_without_network_candidates(self):
-        answer = build_inactive_sdp(
-            "v=0\r\n"
-            "o=- 1 1 IN IP4 192.0.2.1\r\n"
-            "s=-\r\n"
-            "t=0 0\r\n"
-            "a=group:BUNDLE 0 1\r\n"
-            "m=audio 49170 UDP/TLS/RTP/SAVPF 111 0\r\n"
-            "a=mid:0\r\n"
-            "a=ice-ufrag:secret\r\n"
-            "m=video 51372 UDP/TLS/RTP/SAVPF 96\r\n"
-            "a=mid:1\r\n"
-        )
-        self.assertIn("m=audio 0 UDP/TLS/RTP/SAVPF 111 0\r\n", answer)
-        self.assertIn("m=video 0 UDP/TLS/RTP/SAVPF 96\r\n", answer)
-        self.assertEqual(2, answer.count("a=inactive\r\n"))
-        self.assertNotIn("ice-ufrag", answer)
-        self.assertNotIn("192.0.2.1", answer)
-
-
 class _FrameType:
     name = "TEXT"
 
@@ -233,6 +217,82 @@ class _TestDecliner(SipDecliner):
 
 
 class SipFlowTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(importlib.util.find_spec("aiortc"), "aiortc is not installed")
+    async def test_real_webrtc_answer_smoke(self):
+        from aiortc import RTCConfiguration, RTCPeerConnection
+
+        caller = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        peer = None
+        try:
+            caller.addTransceiver("audio", direction="sendonly")
+            offer = await caller.createOffer()
+            await caller.setLocalDescription(offer)
+            peer, answer = await create_inactive_webrtc_answer(caller.localDescription.sdp)
+            self.assertIn("a=ice-ufrag:", answer)
+            self.assertIn("a=fingerprint:", answer)
+            self.assertIn("a=inactive", answer)
+            self.assertNotIn("m=audio 0 ", answer)
+            self.assertEqual(
+                ["inactive"],
+                [transceiver.direction for transceiver in peer.getTransceivers()],
+            )
+        finally:
+            if peer is not None:
+                await peer.close()
+            await caller.close()
+
+    async def test_webrtc_answer_uses_transport_but_attaches_no_media(self):
+        peers = []
+
+        class FakeTransceiver:
+            direction = "recvonly"
+
+        class FakePeer:
+            def __init__(self, configuration):
+                self.configuration = configuration
+                self.transceivers = [FakeTransceiver(), FakeTransceiver()]
+                self.localDescription = None
+                self.closed = False
+                peers.append(self)
+
+            async def setRemoteDescription(self, description):
+                self.remote = description
+
+            def getTransceivers(self):
+                return self.transceivers
+
+            async def createAnswer(self):
+                return types.SimpleNamespace(sdp="draft", type="answer")
+
+            async def setLocalDescription(self, _description):
+                self.localDescription = types.SimpleNamespace(
+                    sdp=(
+                        "v=0\r\n"
+                        "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+                        "a=ice-ufrag:local\r\n"
+                        "a=fingerprint:sha-256 00:11\r\n"
+                        "a=inactive\r\n"
+                    ),
+                    type="answer",
+                )
+
+            async def close(self):
+                self.closed = True
+
+        fake_aiortc = types.SimpleNamespace(
+            RTCConfiguration=lambda **kwargs: kwargs,
+            RTCPeerConnection=FakePeer,
+            RTCSessionDescription=lambda **kwargs: types.SimpleNamespace(**kwargs),
+        )
+        with patch.dict(sys.modules, {"aiortc": fake_aiortc}):
+            peer, answer = await create_inactive_webrtc_answer("v=0\r\nm=audio 9 RTP/AVP 0\r\n")
+
+        self.assertIn("a=ice-ufrag:local", answer)
+        self.assertIn("a=fingerprint:sha-256", answer)
+        self.assertEqual(["inactive", "inactive"], [item.direction for item in peer.transceivers])
+        self.assertFalse(peer.closed)
+        await peer.close()
+
     async def test_register_ring_answer_ack_bye_and_unregister(self):
         events = []
         credentials = SipCredentials(
@@ -243,14 +303,33 @@ class SipFlowTests(unittest.IsolatedAsyncioTestCase):
             expires_at=time.time() + 10,
             event=lambda kind, **details: events.append((kind, details)),
         )
-        task = asyncio.create_task(decliner.run())
-        for _attempt in range(50):
-            if any(kind == "sip_ringing_sent" for kind, _details in events):
-                break
-            await asyncio.sleep(0)
-        decliner.request_decline()
-        outcome = await asyncio.wait_for(task, 2)
+        class FlowPeer:
+            closed = False
+
+            async def close(self):
+                self.closed = True
+
+        peer = FlowPeer()
+        sdp_answer = (
+            "v=0\r\n"
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            "a=ice-ufrag:local\r\n"
+            "a=fingerprint:sha-256 00:11\r\n"
+            "a=inactive\r\n"
+        )
+        with patch(
+            "vdome.vdome_sip.create_inactive_webrtc_answer",
+            return_value=(peer, sdp_answer),
+        ):
+            task = asyncio.create_task(decliner.run())
+            for _attempt in range(50):
+                if any(kind == "sip_ringing_sent" for kind, _details in events):
+                    break
+                await asyncio.sleep(0)
+            decliner.request_decline()
+            outcome = await asyncio.wait_for(task, 2)
         self.assertTrue(outcome.confirmed)
+        self.assertTrue(peer.closed)
         self.assertEqual("answered_and_ended", outcome.result)
         starts = [message.split("\r\n", 1)[0] for message in decliner.ws.sent]
         self.assertIn("SIP/2.0 180 Ringing", starts)

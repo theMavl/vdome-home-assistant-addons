@@ -1,5 +1,5 @@
 name: "VDome"
-version: "0.3.4"
+version: "0.3.5"
 slug: "vdome"
 description: "Открытие двери и автооткрытие для МТС VDome"
 url: "https://github.com/theMavl/vdome-home-assistant-addons/tree/main/vdome"
